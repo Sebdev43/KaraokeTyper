@@ -11,6 +11,7 @@ use crate::shortcut_activation::{ActivationRules, Effect, KeyEvent, SharedMachin
 use crate::AppState;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
@@ -35,6 +36,15 @@ pub(crate) fn feed_key(
 ) {
     let rules = activation_rules(app_handle);
     machine.on_key_into(event, rules, effects);
+}
+
+/// Escape pressed (any device): cancel the dictation in progress, if any.
+///
+/// The key is read passively, never grabbed: outside a dictation this is a no-op,
+/// and during one the focused application still receives its Escape as well.
+pub(crate) fn cancel_key(app_handle: &AppHandle, machine: &SharedMachine, effects: &EffectQueue) {
+    let state = app_handle.state::<AppState>();
+    let _ = machine.cancel_into(effects, &state.cancel_requested);
 }
 
 /// Run the machine's effects one after the other, each shielded from panics so the
@@ -63,7 +73,7 @@ pub(crate) fn spawn_effect_executor(app_handle: AppHandle, machine: SharedMachin
             }
             // The pipeline drained: a press remembered meanwhile starts the next session,
             // through the same guarded path as any other effect.
-            if effect == Effect::StopRecording {
+            if matches!(effect, Effect::StopRecording | Effect::Discard) {
                 if let Some(next) = machine.on_processing_finished() {
                     let _ = requeue.send(next);
                 }
@@ -77,12 +87,41 @@ async fn run_effect(app_handle: &AppHandle, machine: &SharedMachine, effect: Eff
     match effect {
         Effect::StartRecording => begin_recording(app_handle, machine).await,
         Effect::StopRecording => run_stop_pipeline(app_handle).await,
+        Effect::Discard => discard_recording(app_handle).await,
     }
+}
+
+/// Escape during a recording: stop the capture, drop the audio, back to idle.
+async fn discard_recording(app_handle: &AppHandle) {
+    let state = app_handle.state::<AppState>();
+    let stop = state
+        .audio_capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_recording();
+    if let Ok(handle) = stop {
+        // The reply is awaited so the worker is idle before the next session; the
+        // samples are dropped unread.
+        let _ = tokio::task::spawn_blocking(move || handle.wait()).await;
+    }
+    crate::dev_log!("[SHORTCUT] Dictation cancelled — audio discarded");
+    crate::emit_idle(app_handle, "Dictation cancelled");
+    crate::hide_overlay_animated(app_handle);
+}
+
+/// Whether Escape asked the running pipeline to drop its result.
+fn abort_requested(app_handle: &AppHandle) -> bool {
+    app_handle
+        .state::<AppState>()
+        .cancel_requested
+        .load(Ordering::SeqCst)
 }
 
 async fn begin_recording(app_handle: &AppHandle, machine: &SharedMachine) {
     let state = app_handle.state::<AppState>();
     let t0 = state.mark_session_start();
+    // A new session: an Escape aimed at the previous one no longer applies.
+    state.cancel_requested.store(false, Ordering::SeqCst);
     crate::dev_log!("[TIMING] ========== RECORDING SESSION START ==========");
 
     // Show overlay centered on cursor's monitor
@@ -141,6 +180,12 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
         t0.elapsed().as_millis(),
         transcription
     );
+    if abort_requested(app_handle) {
+        crate::dev_log!("[SHORTCUT] Dictation cancelled during processing — not typed");
+        crate::emit_idle(app_handle, "Dictation cancelled");
+        crate::hide_overlay_animated(app_handle);
+        return;
+    }
 
     // Linux hides the overlay before pasting: RustDesk and other remote desktops need
     // unambiguous focus. Elsewhere the target keeps focus while the overlay is up, so

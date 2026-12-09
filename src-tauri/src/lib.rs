@@ -122,6 +122,9 @@ pub(crate) struct AppState {
     pub recording_start_time: Arc<Mutex<Option<std::time::Instant>>>,
     last_stt_activity: Arc<std::sync::atomic::AtomicU64>,
     idle_watcher_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised by Escape while a dictation is being transcribed: the pipeline drops
+    /// the text instead of typing it. Cleared when the next session starts.
+    pub(crate) cancel_requested: std::sync::atomic::AtomicBool,
 }
 
 /// Everything `TextOutput` needs, read from the config in one go.
@@ -198,6 +201,7 @@ impl Default for AppState {
             recording_start_time: Arc::new(Mutex::new(None)),
             last_stt_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idle_watcher_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_requested: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -652,7 +656,7 @@ fn set_capture_suppressed(capture: &Mutex<AudioCapture>, suppressed: bool) {
         .set_suppressed(suppressed);
 }
 
-fn emit_idle(app_handle: &AppHandle, message: &str) {
+pub(crate) fn emit_idle(app_handle: &AppHandle, message: &str) {
     app_handle
         .emit(
             "status-changed",

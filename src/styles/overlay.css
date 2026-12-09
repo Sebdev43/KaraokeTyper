@@ -24,9 +24,9 @@ body {
 
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-height: 36px;
-  max-width: 292px;
+  max-width: 332px;
   box-sizing: border-box;
   padding: 0 14px;
   /* A pill on one line, a rounded box when an error wraps to two. */

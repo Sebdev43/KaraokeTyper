@@ -317,7 +317,7 @@ export const fr = {
       transcription_failed: "La transcription a échoué — réessayez",
       typing_failed: "Texte non tapé — récupérez-le dans Paramètres → Historique",
     },
-    noSound: "Aucun son capté — vérifiez le micro",
+    noSound: "Aucun son — vérifiez le micro",
   },
 };
 

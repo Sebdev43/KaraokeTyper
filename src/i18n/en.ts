@@ -310,6 +310,6 @@ export const en: Dict = {
       transcription_failed: "Transcription failed — try again",
       typing_failed: "Text not typed — recover it in Settings → History",
     },
-    noSound: "No sound detected — check the mic",
+    noSound: "No sound — check the mic",
   },
 };

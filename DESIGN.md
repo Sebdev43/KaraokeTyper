@@ -254,7 +254,7 @@ Nets et discrets : coins de 6 px, 36 px de haut, aucun relief, l'accent n'appara
 La pilule d'overlay : fond glass black, bord glass edge, 36 px de haut, rayon 18 px (pilule sur une ligne, boîte arrondie quand une erreur passe sur deux), 14 px de marge, flou de 12 px. Apparition en 90 ms, disparition en 180 ms : elle doit être là à l'appui. De gauche à droite : une marque propre à chaque état, un vumètre de 7 barres de 3 px, un libellé 13 px, et pendant la dictée un bouton d'annulation de 24 px.
 
 - **Démarrage** (gris) : point, barres en pulsation lente, « Démarrage du micro… » ; dès que le micro délivre, **Écoute** (rouge) : point pulsant, barres pilotées par le niveau réel (attaque rapide, relâche lente, l'onde part du centre).
-- **Aucun son** (ambre) : barres à plat, « Aucun son capté — vérifiez le micro ».
+- **Aucun son** (ambre) : barres à plat, « Aucun son — vérifiez le micro ».
 - **Transcription** (ambre) : éclair, barres en ondulation, nom du moteur.
 - **Terminé** (vert, coche tracée), **Annulé** (gris, croix) : 0,7 s puis fondu. **Erreur** (rouge, alerte) : la phrase qui dit quoi faire, 4 s.
 - Le bouton d'annulation équivaut à Échap et ne prend jamais le focus (fenêtre non focalisable, `tabIndex=-1`) ; c'est le seul bouton du HUD.

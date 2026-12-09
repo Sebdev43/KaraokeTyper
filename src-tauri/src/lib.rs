@@ -1040,7 +1040,7 @@ async fn show_settings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-const OVERLAY_WIDTH: f64 = 300.0;
+const OVERLAY_WIDTH: f64 = 340.0;
 const OVERLAY_HEIGHT: f64 = 80.0;
 /// Gap between the top edge of the monitor and the overlay window.
 const OVERLAY_TOP_MARGIN: f64 = 20.0;

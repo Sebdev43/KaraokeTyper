@@ -124,6 +124,46 @@ fn metadata_differs(installed: &str, bundled: &str) -> bool {
     }
 }
 
+/// `metadata` with the running GNOME Shell major version added to `shell-version`.
+/// GNOME refuses an extension that does not list its version, and the extension
+/// only uses APIs stable since 45: declaring the running version keeps it loading
+/// on releases newer than this build. Unchanged when the version is unknown, already
+/// listed, or the text is not the expected JSON.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn with_shell_version(metadata: &str, major: Option<&str>) -> String {
+    let Some(major) = major else {
+        return metadata.to_string();
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(metadata) else {
+        return metadata.to_string();
+    };
+    let Some(list) = value
+        .get_mut("shell-version")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return metadata.to_string();
+    };
+    if list.iter().any(|v| v.as_str() == Some(major)) {
+        return metadata.to_string();
+    }
+    list.push(serde_json::Value::String(major.to_string()));
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| metadata.to_string())
+}
+
+/// Major version out of `gnome-shell --version` ("GNOME Shell 51.0" -> "51").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_shell_major(version_output: &str) -> Option<String> {
+    let version = version_output.split_whitespace().last()?;
+    let major = version.split('.').next()?;
+    (!major.is_empty() && major.chars().all(|c| c.is_ascii_digit())).then(|| major.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn running_shell_major() -> Option<String> {
+    let output = gnome_cmd("gnome-shell", &["--version"])?;
+    parse_shell_major(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Add `uuid` to a GVariant string list as printed by `gsettings get`
 /// (`@as []`, `['a', 'b']`). `None` when it is already there.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -156,47 +196,6 @@ fn gsettings_list_contains(current: &str, uuid: &str) -> bool {
     add_to_gsettings_list(current, uuid).is_none()
 }
 
-/// Write the two-file archive that `gnome-extensions install` expects.
-///
-/// Split out of `install_focused_window_extension` so it can be tested: the
-/// surrounding command shells out to `gnome-extensions` and needs a GNOME
-/// session, while this part is pure file writing and is the only thing in the
-/// project that uses the `zip` crate — a silent change in how it stores entries
-/// would leave an archive GNOME rejects, with no test to catch it.
-///
-/// Entries are stored uncompressed: the payload is two small text files, and
-/// GNOME reads the archive once at install time.
-#[cfg(target_os = "linux")]
-fn write_extension_zip(
-    zip_path: &std::path::Path,
-    extension_js: &str,
-    metadata_json: &str,
-) -> Result<(), String> {
-    use std::io::Write;
-
-    let zip_file =
-        std::fs::File::create(zip_path).map_err(|e| format!("Failed to create zip: {}", e))?;
-    let mut zip = zip::ZipWriter::new(zip_file);
-
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-
-    for (name, contents) in [
-        ("extension.js", extension_js),
-        ("metadata.json", metadata_json),
-    ] {
-        zip.start_file(name, options)
-            .map_err(|e| format!("Failed to add {} to zip: {}", name, e))?;
-        zip.write_all(contents.as_bytes())
-            .map_err(|e| format!("Failed to write {}: {}", name, e))?;
-    }
-
-    zip.finish()
-        .map_err(|e| format!("Failed to finish zip: {}", e))?;
-
-    Ok(())
-}
-
 #[cfg(target_os = "linux")]
 fn get_gnome_extension_path() -> std::path::PathBuf {
     dirs::data_dir()
@@ -211,6 +210,9 @@ fn gnome_cmd(program: &str, args: &[&str]) -> Option<std::process::Output> {
     let (xdg_runtime, dbus_addr) = crate::get_dbus_env();
     std::process::Command::new(program)
         .args(args)
+        // `gnome-extensions info` translates its labels ("État:" in French): the
+        // parsers read the C locale's "State:".
+        .env("LC_ALL", "C")
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
         .output()
@@ -318,7 +320,9 @@ fn bundled_source_dir(app_handle: &AppHandle) -> Result<std::path::PathBuf, Stri
     }
 }
 
-/// Zip the bundled files and `gnome-extensions install --force` them.
+/// Write the bundled files into the user's extension folder, with the running
+/// GNOME Shell version declared. Done directly rather than through
+/// `gnome-extensions install`, whose silent failures left an outdated copy in place.
 #[cfg(target_os = "linux")]
 fn install_from(source_path: &std::path::Path) -> Result<(), String> {
     use std::fs;
@@ -327,25 +331,19 @@ fn install_from(source_path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to read extension.js: {}", e))?;
     let metadata_json = fs::read_to_string(source_path.join("metadata.json"))
         .map_err(|e| format!("Failed to read metadata.json: {}", e))?;
+    let metadata_json = with_shell_version(&metadata_json, running_shell_major().as_deref());
 
-    let zip_path = std::env::temp_dir().join(format!("{}.zip", EXT_UUID));
-    write_extension_zip(&zip_path, &extension_js, &metadata_json)?;
-    crate::dev_log!("[GNOME EXT] Created zip at: {}", zip_path.display());
-
-    let install_result = gnome_cmd(
-        "gnome-extensions",
-        &["install", "--force", &zip_path.to_string_lossy()],
-    );
-    let _ = fs::remove_file(&zip_path);
-
-    match install_result {
-        Some(o) if o.status.success() => Ok(()),
-        Some(o) => Err(format!(
-            "gnome-extensions install failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-        )),
-        None => Err("Failed to run gnome-extensions install".to_string()),
+    let target = get_gnome_extension_path();
+    fs::create_dir_all(&target)
+        .map_err(|e| format!("Failed to create {}: {}", target.display(), e))?;
+    for (name, contents) in [
+        ("extension.js", extension_js.as_str()),
+        ("metadata.json", metadata_json.as_str()),
+    ] {
+        fs::write(target.join(name), contents)
+            .map_err(|e| format!("Failed to write {}: {}", name, e))?;
     }
+    Ok(())
 }
 
 /// Startup maintenance on GNOME: install the extension when it is missing,
@@ -367,7 +365,9 @@ pub fn maintain_on_startup(app_handle: &AppHandle) {
     let installed_dir = get_gnome_extension_path();
     let installed =
         std::fs::read_to_string(installed_dir.join("metadata.json")).unwrap_or_default();
-    let bundled = std::fs::read_to_string(source.join("metadata.json")).unwrap_or_default();
+    let bundled = std::fs::read_to_string(source.join("metadata.json"))
+        .map(|m| with_shell_version(&m, running_shell_major().as_deref()))
+        .unwrap_or_default();
     let missing = !installed_dir.join("extension.js").exists();
 
     if missing || (!bundled.is_empty() && metadata_differs(&installed, &bundled)) {
@@ -514,70 +514,40 @@ pub async fn remove_focused_window_extension() -> Result<String, String> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::write_extension_zip;
-    use std::io::Read;
-
-    /// The archive GNOME receives must hold both files, under exactly these
-    /// names and byte for byte. Remove either `start_file` call and this fails.
-    #[test]
-    fn the_archive_holds_both_files_unchanged() {
-        let dir = std::env::temp_dir().join(format!("karaoketyper-ziptest-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let zip_path = dir.join("extension.zip");
-
-        let js = "// accents: é à ü, and a brace }\nlet x = 1;\n";
-        let meta = r#"{"uuid":"focused-window-dbus@karaoketyper","name":"Focused Window"}"#;
-
-        write_extension_zip(&zip_path, js, meta).expect("writing the archive");
-
-        let file = std::fs::File::open(&zip_path).expect("reopening the archive");
-        let mut archive = zip::ZipArchive::new(file).expect("the archive is readable");
-
-        // zip 9 returns each entry name as `Result<Cow<str>, ZipError>` — a
-        // name that is not valid UTF-8 is an error rather than a lossy string.
-        let names: Vec<String> = (0..archive.len())
-            .map(|i| {
-                archive
-                    .by_index(i)
-                    .expect("entry is readable")
-                    .name()
-                    .expect("entry name is valid UTF-8")
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(names.len(), 2, "exactly two entries, got {:?}", names);
-        assert!(names.contains(&"extension.js".to_string()), "{:?}", names);
-        assert!(names.contains(&"metadata.json".to_string()), "{:?}", names);
-
-        for (name, expected) in [("extension.js", js), ("metadata.json", meta)] {
-            let mut entry = archive.by_name(name).expect(name);
-            let mut got = String::new();
-            entry.read_to_string(&mut got).expect("reading the entry");
-            assert_eq!(got, expected, "{} came back altered", name);
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A path that cannot be created has to surface as an error rather than
-    /// leaving the caller to install an archive that was never written.
-    #[test]
-    fn an_unwritable_path_is_reported() {
-        let err = write_extension_zip(
-            std::path::Path::new("/proc/self/definitely-not-writable/x.zip"),
-            "js",
-            "{}",
-        )
-        .expect_err("writing under /proc must fail");
-        assert!(err.contains("Failed to create zip"), "{}", err);
-    }
-}
-
 #[cfg(test)]
 mod pure_tests {
     use super::*;
+
+    #[test]
+    fn the_running_shell_version_is_declared_once() {
+        let meta = r#"{"uuid":"x","shell-version":["45","50"]}"#;
+        let out = with_shell_version(meta, Some("51"));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["shell-version"], serde_json::json!(["45", "50", "51"]));
+        assert_eq!(v["uuid"], "x");
+        assert_eq!(with_shell_version(meta, Some("50")), meta);
+        assert_eq!(with_shell_version(meta, None), meta);
+        assert_eq!(with_shell_version("not json", Some("51")), "not json");
+        // A patched install compared with the same patched bundle: no reinstall loop.
+        assert!(!metadata_differs(
+            &out,
+            &with_shell_version(meta, Some("51"))
+        ));
+    }
+
+    #[test]
+    fn the_shell_major_is_read_from_its_version_line() {
+        assert_eq!(
+            parse_shell_major("GNOME Shell 50.1\n").as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            parse_shell_major("GNOME Shell 48.rc").as_deref(),
+            Some("48")
+        );
+        assert_eq!(parse_shell_major(""), None);
+        assert_eq!(parse_shell_major("GNOME Shell beta"), None);
+    }
 
     const INFO_48: &str = "focused-window-dbus@karaoketyper\n  Name: Focused Window D-Bus\n  Enabled: Yes\n  State: OUT OF DATE\n";
 

@@ -1246,9 +1246,17 @@ pub(crate) fn flash_overlay(app: &AppHandle, state: &str, millis: u64) {
     });
 }
 
-/// A dictation reached its end: "done" (typed) or "cancelled", briefly.
+/// A dictation reached its end: "done" (typed) or "cancelled", briefly — only on an
+/// overlay still on screen. Linux hides it before pasting, and showing it again
+/// there hands it the keyboard focus on GNOME Wayland (which ignores `focusable`):
+/// the keys typed right after the dictation would land in the overlay.
 pub(crate) fn flash_overlay_outcome(app: &AppHandle, state: &str) {
-    flash_overlay(app, state, OVERLAY_FLASH_MS);
+    let visible = app
+        .get_webview_window("overlay")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if visible {
+        flash_overlay(app, state, OVERLAY_FLASH_MS);
+    }
 }
 
 /// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS`.

@@ -17,144 +17,280 @@ body {
   justify-content: center;
 }
 
-/* Main overlay container — opacity:0 by default, fade-in class shows it */
-.overlay-container {
+/* Plain rgba only: no color-mix(), which old WebKit (macOS 10.15-12) drops whole. */
+.overlay-pill {
+  --tone: rgba(255, 255, 255, 0.55);
+  --tone-text: rgba(255, 255, 255, 0.78);
+
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 18px;
+  min-height: 36px;
+  max-width: 292px;
+  box-sizing: border-box;
+  padding: 0 14px;
+  /* A pill on one line, a rounded box when an error wraps to two. */
+  border-radius: 18px;
   background: rgba(0, 0, 0, 0.82);
   backdrop-filter: blur(12px);
-  border-radius: 14px;
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  user-select: none;
+  cursor: default;
+
+  /* Hidden: 180 ms fade-out (FADE_OUT_MS / OVERLAY_FADE_OUT_MS). */
   opacity: 0;
-  transition: opacity 300ms ease-out;
+  transform: translateY(-4px) scale(0.97);
+  transition:
+    opacity 180ms ease-in,
+    transform 180ms ease-in;
 }
 
-.overlay-container.fade-in {
+/* Shown: in 90 ms, so the pill reads as there on the press itself. */
+.overlay-pill.is-shown {
   opacity: 1;
+  transform: none;
+  transition:
+    opacity 90ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Dots */
-.dot {
+/* The pill keeps room for the cancel button on the right. */
+.overlay-pill[data-state="starting"],
+.overlay-pill[data-state="recording"],
+.overlay-pill[data-state="silent"],
+.overlay-pill[data-state="processing"] {
+  padding-right: 6px;
+}
+
+/* State tones: red = live mic, amber = waiting on the machine or on the user,
+   green = done, grey = nothing happening. Each comes with its own mark and label. */
+.overlay-pill[data-state="starting"],
+.overlay-pill[data-state="cancelled"],
+.overlay-pill[data-state="idle"] {
+  --tone: rgba(255, 255, 255, 0.5);
+  --tone-text: rgba(255, 255, 255, 0.75);
+}
+.overlay-pill[data-state="recording"] {
+  --tone: #ef4444;
+  --tone-text: #f87171;
+}
+.overlay-pill[data-state="silent"],
+.overlay-pill[data-state="processing"] {
+  --tone: #f59e0b;
+  --tone-text: #fbbf24;
+}
+.overlay-pill[data-state="done"] {
+  --tone: #34d399;
+  --tone-text: #6ee7b7;
+}
+.overlay-pill[data-state="error"] {
+  --tone: #ef4444;
+  --tone-text: #f87171;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+/* Left-hand light */
+.mark {
+  flex: none;
+  color: var(--tone);
+  transition: color 120ms ease-out, background-color 120ms ease-out;
+}
+
+.mark-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  flex-shrink: 0;
+  background: var(--tone);
 }
 
-.dot-green {
-  background: #34d399;
-  box-shadow: 0 0 6px rgba(52, 211, 153, 0.4);
-}
-
-.dot-red {
-  background: #ef4444;
+.overlay-pill[data-state="recording"] .mark-dot {
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.5);
+  animation: mark-pulse 1.2s ease-in-out infinite;
 }
 
-.dot-pulse {
-  animation: dot-pulse 1.2s ease-in-out infinite;
+.overlay-pill[data-state="silent"] .mark-dot {
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.45);
 }
 
-@keyframes dot-pulse {
-  0%, 100% { opacity: 0.5; transform: scale(0.9); }
-  50% { opacity: 1; transform: scale(1.15); }
-}
-
-/* Text */
-.overlay-text {
-  font-size: 13px;
-  font-weight: 500;
-  color: rgba(255, 255, 255, 0.75);
-  white-space: nowrap;
-}
-
-.text-red {
-  color: #f87171;
-}
-
-/* Error messages are sentences: let them wrap inside the 300px window. */
-.overlay-error {
-  white-space: normal;
-  max-width: 236px;
-  line-height: 1.3;
-}
-
-.text-amber {
-  color: #fbbf24;
-}
-
-/* Sound wave bars */
-.bars-container {
-  display: flex;
-  align-items: end;
-  justify-content: center;
-  gap: 3px;
-  height: 20px;
-  overflow: hidden;
-}
-
-.bar {
-  width: 3px;
-  border-radius: 2px;
-  min-height: 4px;
-}
-
-.bar-red {
-  background: #ef4444;
-}
-
-.bar-amber {
-  background: #f59e0b;
-}
-
-/* Zap icon */
-.icon-zap {
+.mark-icon {
   width: 14px;
   height: 14px;
-  color: #f59e0b;
-  flex-shrink: 0;
-  animation: dot-pulse 1.2s ease-in-out infinite;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-/* Live mic meter: heights come from the `mic-level` event (~25 Hz). */
-.bar-level {
-  transition: height 60ms linear;
+.overlay-pill[data-state="processing"] .mark-icon {
+  animation: mark-pulse 1.2s ease-in-out infinite;
 }
 
-/* Animations */
-@keyframes shimmer {
-  0%, 100% { height: 6px; opacity: 0.3; }
-  50% { height: 16px; opacity: 1; }
+.overlay-pill[data-state="done"] .mark-icon path {
+  stroke-dasharray: 22;
+  stroke-dashoffset: 22;
+  animation: mark-draw 220ms cubic-bezier(0.16, 1, 0.3, 1) 40ms forwards;
 }
 
-.overlay-shimmer {
-  animation: shimmer 1s ease-in-out infinite;
+@keyframes mark-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
-/* Reduced motion: keep every state readable, drop the looping animations.
-   The processing bars rest at a mid height so the state still reads as "working";
-   the mic meter keeps following the level, which is information, not decoration. */
+@keyframes mark-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Level meter: 7 bars of 3 px, scaled from JS (transform only, no layout). */
+.meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  flex: none;
+}
+
+.meter-bar {
+  width: 3px;
+  height: 18px;
+  border-radius: 1.5px;
+  background: var(--tone);
+  transform: scaleY(0.18);
+  transition: background-color 120ms ease-out;
+}
+
+/* Waiting for the mic: a quiet travelling pulse, no fake levels. */
+.overlay-pill[data-state="starting"] .meter-bar {
+  opacity: 0.6;
+  animation: meter-wait 900ms ease-in-out infinite;
+  animation-delay: calc(var(--d) * 90ms);
+}
+
+/* No sound: the bars rest flat; the label says why. */
+.overlay-pill[data-state="silent"] .meter-bar {
+  opacity: 0.7;
+}
+
+/* Transcribing: the same bars, now a steady shimmer. */
+.overlay-pill[data-state="processing"] .meter-bar {
+  animation: meter-work 1s ease-in-out infinite;
+  animation-delay: calc(var(--d) * 120ms);
+}
+
+@keyframes meter-wait {
+  0%,
+  100% {
+    transform: scaleY(0.18);
+  }
+  50% {
+    transform: scaleY(0.4);
+  }
+}
+
+@keyframes meter-work {
+  0%,
+  100% {
+    transform: scaleY(0.3);
+    opacity: 0.4;
+  }
+  50% {
+    transform: scaleY(0.85);
+    opacity: 1;
+  }
+}
+
+/* Label */
+.overlay-label {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--tone-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Error messages are sentences: let them wrap inside the window. */
+.overlay-pill[data-state="error"] .overlay-label {
+  white-space: normal;
+}
+
+/* Cancel: small, quiet until hovered; a click never takes the focus. */
+.overlay-cancel {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.5);
+  cursor: pointer;
+  transition:
+    background-color 100ms ease-out,
+    color 100ms ease-out;
+}
+
+.overlay-cancel:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.overlay-cancel:active {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.overlay-cancel svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
+/* Reduced motion: every state stays readable, the loops stop. The live meter keeps
+   following the level: that is information, not decoration. */
 @media (prefers-reduced-motion: reduce) {
-  .overlay-container {
-    transition: none;
+  .overlay-pill,
+  .overlay-pill.is-shown {
+    transform: none;
+    transition: opacity 1ms linear;
   }
 
-  .dot-pulse,
-  .icon-zap,
-  .overlay-shimmer {
-    animation: none;
+  .overlay-pill .mark,
+  .overlay-pill .mark-dot,
+  .overlay-pill .mark-icon,
+  .overlay-pill .meter-bar {
+    animation: none !important;
   }
 
-  .bar-level {
-    transition: none;
+  .overlay-pill[data-state="done"] .mark-icon path {
+    stroke-dashoffset: 0;
   }
 
-  .overlay-shimmer {
-    height: 10px;
+  .overlay-pill[data-state="starting"] .meter-bar {
+    transform: scaleY(0.3);
+  }
+
+  .overlay-pill[data-state="processing"] .meter-bar {
+    transform: scaleY(0.6);
     opacity: 0.8;
   }
 }

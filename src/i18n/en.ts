@@ -295,9 +295,13 @@ export const en: Dict = {
   },
   overlay: {
     ready: "Ready",
-    listening: "Listening...",
-    processing: "Processing",
-    transcribingWith: (engine: string) => `${engine}…`,
+    starting: "Starting mic…",
+    listening: "Listening…",
+    done: "Text typed",
+    cancelled: "Dictation cancelled",
+    cancel: "Cancel dictation (Esc)",
+    processing: "Transcribing…",
+    transcribingWith: (engine: string) => `Transcribing · ${engine}`,
     errors: {
       no_audio: "No sound recorded — check the selected mic",
       mic_failed: "The mic did not start — check Settings → Audio",

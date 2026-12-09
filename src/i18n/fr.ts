@@ -302,9 +302,13 @@ export const fr = {
   },
   overlay: {
     ready: "Prêt",
-    listening: "Écoute...",
-    processing: "Traitement",
-    transcribingWith: (engine: string) => `${engine}…`,
+    starting: "Démarrage du micro…",
+    listening: "Écoute…",
+    done: "Texte tapé",
+    cancelled: "Dictée annulée",
+    cancel: "Annuler la dictée (Échap)",
+    processing: "Transcription…",
+    transcribingWith: (engine: string) => `Transcription · ${engine}`,
     errors: {
       no_audio: "Aucun son enregistré — vérifiez le micro choisi",
       mic_failed: "Le micro n'a pas démarré — vérifiez Paramètres → Audio",

@@ -263,6 +263,12 @@ async getGpuInfo() : Promise<Result<GpuInfo, string>> {
 }
 },
 /**
+ * Engine, compute device and last measured latency, for the settings footer.
+ */
+async getRuntimeStatus() : Promise<RuntimeStatus> {
+    return await TAURI_INVOKE("get_runtime_status");
+},
+/**
  * Get current GPU status (mode, failures, etc.)
  */
 async getGpuStatus() : Promise<Result<GpuStatus, string>> {
@@ -589,6 +595,27 @@ export type PasteMethod =
 /**
  * How the shortcut's press and release drive a recording.
  */
+/**
+ * What the settings footer shows: the engine that will run the next dictation,
+ * where it runs, and how long the last one took.
+ */
+export type RuntimeStatus = { 
+/**
+ * Short engine name ("Whisper", "Parakeet").
+ */
+engine: string; 
+/**
+ * Model the engine runs (the configured Whisper model, or the engine's own).
+ */
+model: string; 
+/**
+ * Whether that engine runs on the GPU.
+ */
+gpu: boolean; 
+/**
+ * Release → text typed of the last dictation, if one completed this session.
+ */
+last_latency_ms: number | null }
 export type ShortcutActivation = 
 /**
  * Hold to record, release to stop (push-to-talk).

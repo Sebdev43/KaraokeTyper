@@ -60,6 +60,13 @@ pub fn engine_label(engine: EngineType) -> &'static str {
     }
 }
 
+/// Whether a dictation on `engine` runs on the GPU: only Whisper has a GPU path,
+/// only in a GPU build, only when enabled and not auto-disabled after failures.
+#[must_use]
+pub fn runs_on_gpu(engine: EngineType, use_gpu: bool, gpu_build: bool, gpu_disabled: bool) -> bool {
+    engine == EngineType::Whisper && use_gpu && gpu_build && !gpu_disabled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +110,14 @@ mod tests {
             serde_json::to_string(&OverlayError::TypingFailed).unwrap(),
             "\"typing_failed\""
         );
+    }
+
+    #[test]
+    fn only_whisper_on_an_enabled_gpu_build_counts_as_gpu() {
+        assert!(runs_on_gpu(EngineType::Whisper, true, true, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, false, true, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, true, false, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, true, true, true));
+        assert!(!runs_on_gpu(EngineType::Parakeet, true, true, false));
     }
 }

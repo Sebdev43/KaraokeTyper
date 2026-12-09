@@ -274,6 +274,13 @@ export const fr = {
     record: "Enregistrer",
     lastTranscription: "Dernière transcription :",
   },
+  footer: {
+    engine: (engine: string, model: string, device: string) => `${engine} (${model}) sur ${device}`,
+    gpu: "GPU",
+    cpu: "CPU",
+    latency: (ms: number) => `dernière dictée tapée ${ms} ms après le relâchement`,
+    noLatency: "aucune dictée mesurée depuis le démarrage",
+  },
   overlay: {
     ready: "Prêt",
     listening: "Écoute...",

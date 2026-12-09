@@ -28,6 +28,7 @@ import {
   type AppConfig,
   commands,
   type OrphanedModel,
+  type RuntimeStatus,
   type ShortcutActivation,
   type UiLanguage,
 } from "@/bindings";
@@ -210,6 +211,22 @@ function SettingsWindow() {
   // saving a literal would silently overwrite whatever the backend holds, and fight the
   // migration in config.rs on every save. Default mirrors DEFAULT_KEY_DELAY_MS there.
   const keyDelayMsRef = useRef(60);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+
+  // Footer facts: refreshed on open and whenever a dictation ends (the backend
+  // goes back to idle), so the latency shown is the last one measured.
+  useEffect(() => {
+    const refresh = () => {
+      void commands.getRuntimeStatus().then(setRuntimeStatus);
+    };
+    refresh();
+    const unlisten = listen<{ status: string }>("status-changed", (event) => {
+      if (event.payload.status === "idle") refresh();
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
 
   // One source of truth for what this window is written in: whatever the store
   // holds, whether it came from the backend on load, from the select below, or
@@ -1956,6 +1973,19 @@ function SettingsWindow() {
 
       {/* Fixed Footer */}
       <div className="flex-none flex items-center justify-end gap-4 px-6 py-4 border-t border-border">
+        {runtimeStatus && (
+          <p className="mr-auto text-xs text-muted-foreground tabular-nums">
+            {t.footer.engine(
+              runtimeStatus.engine,
+              runtimeStatus.model,
+              runtimeStatus.gpu ? t.footer.gpu : t.footer.cpu,
+            )}
+            {" · "}
+            {runtimeStatus.last_latency_ms === null
+              ? t.footer.noLatency
+              : t.footer.latency(runtimeStatus.last_latency_ms)}
+          </p>
+        )}
         {saveStatus && (
           <output
             aria-live="polite"

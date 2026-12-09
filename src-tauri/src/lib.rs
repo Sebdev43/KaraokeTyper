@@ -94,6 +94,20 @@ pub struct GpuInfo {
     pub recommended_model: Option<String>,
 }
 
+/// What the settings footer shows: the engine that will run the next dictation,
+/// where it runs, and how long the last one took.
+#[derive(Clone, Serialize, Type)]
+pub struct RuntimeStatus {
+    /// Short engine name ("Whisper", "Parakeet").
+    pub engine: String,
+    /// Model the engine runs (the configured Whisper model, or the engine's own).
+    pub model: String,
+    /// Whether that engine runs on the GPU.
+    pub gpu: bool,
+    /// Release → text typed of the last dictation, if one completed this session.
+    pub last_latency_ms: Option<u32>,
+}
+
 /// GPU status for real-time monitoring and events
 #[derive(Clone, Serialize, Type)]
 pub struct GpuStatus {
@@ -126,6 +140,9 @@ pub(crate) struct AppState {
     /// Raised by Escape while a dictation is being transcribed: the pipeline drops
     /// the text instead of typing it. Cleared when the next session starts.
     pub(crate) cancel_requested: std::sync::atomic::AtomicBool,
+    /// Release → text typed of the last dictation that reached the target window,
+    /// in milliseconds; 0 until one has.
+    pub(crate) last_latency_ms: std::sync::atomic::AtomicU32,
 }
 
 /// Everything `TextOutput` needs, read from the config in one go.
@@ -203,6 +220,7 @@ impl Default for AppState {
             last_stt_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idle_watcher_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_requested: std::sync::atomic::AtomicBool::new(false),
+            last_latency_ms: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -1702,6 +1720,35 @@ fn get_gpu_info() -> Result<GpuInfo, String> {
     })
 }
 
+/// Engine, compute device and last measured latency, for the settings footer.
+#[tauri::command]
+#[specta::specta]
+fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
+    let (engine, model, use_gpu) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (cfg.stt_backend, cfg.model.clone(), cfg.use_gpu)
+    };
+    let model = match engine {
+        stt::EngineType::Whisper => model,
+        other => other.display_name().to_string(),
+    };
+    let gpu = session_feedback::runs_on_gpu(
+        engine,
+        use_gpu,
+        cfg!(any(feature = "gpu-vulkan", feature = "gpu-metal")),
+        stt::gpu_health::is_gpu_disabled_by_failures(),
+    );
+    let latency = state
+        .last_latency_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    RuntimeStatus {
+        engine: session_feedback::engine_label(engine).to_string(),
+        model,
+        gpu,
+        last_latency_ms: (latency > 0).then_some(latency),
+    }
+}
+
 /// Get current GPU status (mode, failures, etc.)
 #[tauri::command]
 #[specta::specta]
@@ -2022,6 +2069,7 @@ pub fn run() {
             app_data::cleanup_app_data,
             get_gpu_info,
             get_gpu_status,
+            get_runtime_status,
             reset_gpu_failure_count,
             check_ollama_status,
             updater::check_for_update_cmd,

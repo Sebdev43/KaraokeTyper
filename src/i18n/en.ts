@@ -267,6 +267,13 @@ export const en: Dict = {
     record: "Record",
     lastTranscription: "Last transcription:",
   },
+  footer: {
+    engine: (engine: string, model: string, device: string) => `${engine} (${model}) on ${device}`,
+    gpu: "GPU",
+    cpu: "CPU",
+    latency: (ms: number) => `last dictation typed ${ms} ms after release`,
+    noLatency: "no dictation measured since start",
+  },
   overlay: {
     ready: "Ready",
     listening: "Listening...",

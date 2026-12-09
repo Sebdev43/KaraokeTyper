@@ -156,6 +156,8 @@ async fn begin_recording(app_handle: &AppHandle, machine: &SharedMachine) {
 async fn run_stop_pipeline(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let t0 = state.session_start();
+    // The stop effect runs as soon as the release is decided: this is "release".
+    let released_at = std::time::Instant::now();
     crate::dev_log!(
         "[TIMING] T+{}ms: recording STOP — calling do_stop_recording()",
         t0.elapsed().as_millis()
@@ -222,10 +224,17 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
         crate::hide_overlay_animated(app_handle);
     }
     match pasted {
-        Ok(()) => crate::dev_log!(
-            "[TIMING] T+{}ms: ========== SESSION COMPLETE ==========",
-            t0.elapsed().as_millis()
-        ),
+        Ok(()) => {
+            let latency = u32::try_from(released_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+            state
+                .last_latency_ms
+                .store(latency.max(1), Ordering::Relaxed);
+            crate::dev_log!(
+                "[TIMING] T+{}ms: ========== SESSION COMPLETE ({} ms after release) ==========",
+                t0.elapsed().as_millis(),
+                latency
+            );
+        }
         Err(e) => {
             crate::dev_log!(
                 "[TIMING] T+{}ms: paste FAILED: {}",

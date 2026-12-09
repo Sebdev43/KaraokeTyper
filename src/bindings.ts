@@ -504,7 +504,15 @@ export type GnomeExtensionReason =
  * Installed but switched off.
  */
 "disabled"
-export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; needs_restart: boolean; reason: GnomeExtensionReason | null }
+export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; 
+/**
+ * Already in `enabled-extensions`: only GNOME Shell's next login is missing.
+ */
+needs_restart: boolean; 
+/**
+ * Whether the "Enable" action could change anything right now.
+ */
+can_enable: boolean; reason: GnomeExtensionReason | null }
 /**
  * GPU acceleration status
  */

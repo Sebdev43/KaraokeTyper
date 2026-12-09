@@ -199,10 +199,13 @@ export const fr = {
       "Extension GNOME Shell pour la détection automatique des terminaux. Utilise Ctrl+Maj+V dans les terminaux et Ctrl+V ailleurs.",
     active: "Active",
     installedDisabled: "Installée (désactivée)",
+    pendingLogin: "Activée — en attente de reconnexion",
+    pendingLoginHelp:
+      "GNOME chargera l'extension à votre prochaine connexion. En attendant, la détection de secours est utilisée.",
+    enabling: "Activation…",
     notInstalled: "Non installée",
     autoDetection: "Détection automatique active",
     fallbackDetection: "Détection de secours utilisée",
-    installed: "Installée",
     installExtension: "Installer l'extension",
     confirmInstallTitle: "Extension Terminal",
     confirmInstallBody:
@@ -214,9 +217,7 @@ export const fr = {
       out_of_date:
         "Votre version de GNOME refuse cette version de l'extension. Mettez KaraokeTyper à jour.",
       user_extensions_disabled:
-        "Les extensions sont désactivées dans GNOME. Réactivez-les dans l'application Extensions (interrupteur en haut), puis cliquez sur Activer.",
-      needs_relogin:
-        "Extension activée. GNOME la chargera à votre prochaine connexion : fermez la session et reconnectez-vous quand cela vous convient.",
+        "Les extensions sont désactivées dans GNOME. Réactivez-les dans l'application Extensions (interrupteur en haut).",
       error: "GNOME n'a pas pu charger l'extension. Cliquez sur Activer pour réessayer.",
       disabled: "Extension désactivée. Cliquez sur Activer.",
     },

@@ -88,6 +88,12 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # ort-sys (`copy-dylibs`, a default of ort that transcribe-rs keeps) links
+      # the CUDA provider libraries into <profile>/, examples/ and deps/, and
+      # panics when one of them does not exist yet (fresh target directory).
+      - name: Prepare ort-sys dylib directories
+        run: mkdir -p src-tauri/target/{debug,release}/{examples,deps}
+
       # Formatting first: it is the cheapest failure and needs no compilation.
       - name: cargo fmt --check
         working-directory: src-tauri

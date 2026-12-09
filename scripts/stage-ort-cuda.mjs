@@ -6,8 +6,9 @@
 // that directory in its build script output (`cargo:rustc-link-search=...`);
 // the provider libraries sit there next to the static library. ONNX Runtime
 // loads them from the executable's directory, which is why the bundles put them
-// right next to it. (ort's `copy-dylibs` would do the copy into target/, but it
-// panics on a fresh target directory where `examples/` does not exist yet.)
+// right next to it. (ort's `copy-dylibs` also symlinks them into target/, but
+// with CARGO_TARGET_DIR, a target triple or a cleaned tree the cache is the one
+// place that is always right.)
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

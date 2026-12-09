@@ -276,7 +276,7 @@ jobs:
     needs: create-release
     # Note: Intel (x86_64) build disabled - macos-13 runner unavailable
     # Most modern Macs use Apple Silicon (ARM64)
-    runs-on: macos-14
+    runs-on: macos-15  # macos-14 retired by GitHub (2026-12: "configuration not supported")
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -310,7 +310,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # bundle_dmg.sh drives Finder through AppleScript to lay out the DMG window.
           # GitHub's macOS provisioner update (June 2025) made that call time out on the
-          # runners — including macos-14, which this job already pins, so pinning is not
+          # runners — including the macOS image this job pins, so pinning is not
           # the answer. Skipping the cosmetic layout step lets the DMG build; it loses
           # the custom icon positions, not the installer.
           # tauri-apps/tauri-action#1003, #1091

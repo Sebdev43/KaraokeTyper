@@ -33,35 +33,68 @@ pub enum OrtChoice {
     Cpu,
 }
 
-/// Pure decision. `cuda_loads` is only consulted when everything else allows
-/// CUDA, because probing it initialises the CUDA runtime.
-pub fn decide(
+/// Why the ONNX engines run on the CPU instead of CUDA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrtFallback {
+    /// This platform's ONNX Runtime has no CUDA provider.
+    NoCudaBuild,
+    /// GPU acceleration is switched off in the settings.
+    GpuOff,
+    /// No NVIDIA card (or no driver) was found.
+    NoNvidia,
+    /// The CUDA provider failed to load (CUDA 12 / cuDNN 9 missing, ...).
+    ProviderUnavailable(String),
+}
+
+impl OrtFallback {
+    fn describe(&self) -> String {
+        match self {
+            Self::NoCudaBuild => "no CUDA build for this platform".to_string(),
+            Self::GpuOff => "GPU acceleration off".to_string(),
+            Self::NoNvidia => "no NVIDIA GPU detected".to_string(),
+            Self::ProviderUnavailable(e) => format!("CUDA provider unavailable: {e}"),
+        }
+    }
+}
+
+/// Pure decision: `Ok` for CUDA, otherwise why not. `probe` is only consulted
+/// when everything else allows CUDA, because probing it initialises the CUDA
+/// runtime.
+pub fn assess(
     cuda_build: bool,
     use_gpu: bool,
     nvidia_present: bool,
-    cuda_loads: impl FnOnce() -> bool,
-) -> OrtChoice {
-    if cuda_build && use_gpu && nvidia_present && cuda_loads() {
-        OrtChoice::Cuda
+    probe: impl FnOnce() -> Result<(), String>,
+) -> Result<(), OrtFallback> {
+    if !cuda_build {
+        Err(OrtFallback::NoCudaBuild)
+    } else if !use_gpu {
+        Err(OrtFallback::GpuOff)
+    } else if !nvidia_present {
+        Err(OrtFallback::NoNvidia)
     } else {
-        OrtChoice::Cpu
+        probe().map_err(OrtFallback::ProviderUnavailable)
     }
+}
+
+/// Whether the ONNX engines can run on CUDA given `use_gpu`, and if not why. Both
+/// probes are cached, so this is cheap after the first call; it does not touch
+/// the provider the loaded engine already has.
+pub fn status(use_gpu: bool) -> Result<(), OrtFallback> {
+    assess(CUDA_BUILD, use_gpu, nvidia_present(), cuda_probe)
 }
 
 /// Pick the provider before loading Parakeet or Canary, and record it.
 pub fn select(use_gpu: bool) -> OrtChoice {
-    let choice = decide(CUDA_BUILD, use_gpu, nvidia_present(), || {
-        cuda_probe().is_ok()
-    });
-    let reason = match (choice, CUDA_BUILD, use_gpu) {
-        (OrtChoice::Cuda, ..) => "CUDA provider loaded".to_string(),
-        (_, false, _) => "no CUDA build for this platform".to_string(),
-        (_, _, false) => "GPU acceleration off".to_string(),
-        _ if !nvidia_present() => "no NVIDIA GPU detected".to_string(),
-        _ => match cuda_probe() {
-            Err(e) => format!("CUDA provider unavailable: {e}"),
-            Ok(()) => "CPU".to_string(),
-        },
+    let outcome = status(use_gpu);
+    let choice = if outcome.is_ok() {
+        OrtChoice::Cuda
+    } else {
+        OrtChoice::Cpu
+    };
+    let reason = match &outcome {
+        Ok(()) => "CUDA provider loaded".to_string(),
+        Err(fallback) => fallback.describe(),
     };
     eprintln!("[STT/ONNX] execution provider: {choice:?} ({reason})");
     set_ort_accelerator(match choice {
@@ -136,19 +169,34 @@ mod tests {
 
     #[test]
     fn cuda_only_when_every_condition_holds() {
-        assert_eq!(decide(true, true, true, || true), OrtChoice::Cuda);
-        assert_eq!(decide(true, true, true, || false), OrtChoice::Cpu);
-        assert_eq!(decide(true, true, false, || true), OrtChoice::Cpu);
-        assert_eq!(decide(true, false, true, || true), OrtChoice::Cpu);
-        assert_eq!(decide(false, true, true, || true), OrtChoice::Cpu);
+        assert_eq!(assess(true, true, true, || Ok(())), Ok(()));
+        assert_eq!(
+            assess(true, true, true, || Err("no cudnn".to_string())),
+            Err(OrtFallback::ProviderUnavailable("no cudnn".to_string()))
+        );
+        assert_eq!(
+            assess(true, true, false, || Ok(())),
+            Err(OrtFallback::NoNvidia)
+        );
+        assert_eq!(
+            assess(true, false, true, || Ok(())),
+            Err(OrtFallback::GpuOff)
+        );
+        assert_eq!(
+            assess(false, true, true, || Ok(())),
+            Err(OrtFallback::NoCudaBuild)
+        );
     }
 
     #[test]
     fn the_probe_is_skipped_unless_cuda_is_otherwise_allowed() {
         let probe = || panic!("probe must not run");
-        assert_eq!(decide(true, false, true, probe), OrtChoice::Cpu);
-        assert_eq!(decide(true, true, false, probe), OrtChoice::Cpu);
-        assert_eq!(decide(false, true, true, probe), OrtChoice::Cpu);
+        assert_eq!(assess(true, false, true, probe), Err(OrtFallback::GpuOff));
+        assert_eq!(assess(true, true, false, probe), Err(OrtFallback::NoNvidia));
+        assert_eq!(
+            assess(false, true, true, probe),
+            Err(OrtFallback::NoCudaBuild)
+        );
     }
 
     #[test]

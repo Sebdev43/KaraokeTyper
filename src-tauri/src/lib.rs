@@ -125,6 +125,51 @@ pub struct GpuStatus {
     pub failure_count: u32,
 }
 
+/// Why the ONNX engines (Parakeet, Canary) run on the CPU rather than CUDA.
+#[derive(Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OnnxFallbackReason {
+    /// This platform's ONNX Runtime has no CUDA provider.
+    NoCudaBuild,
+    /// GPU acceleration is off in the settings.
+    GpuOff,
+    /// No NVIDIA GPU or driver found.
+    NoNvidia,
+    /// The CUDA provider failed to load; see `detail`.
+    ProviderUnavailable,
+}
+
+/// Where the ONNX engines (Parakeet, Canary) run, for the settings performance card.
+#[derive(Clone, Serialize, Type)]
+pub struct OnnxAccelStatus {
+    /// Whether the ONNX Runtime session uses the CUDA provider.
+    pub cuda: bool,
+    /// Why it runs on the CPU, when it does.
+    pub fallback: Option<OnnxFallbackReason>,
+    /// Loader error behind `ProviderUnavailable` (missing CUDA 12 / cuDNN 9 library, ...).
+    pub detail: Option<String>,
+}
+
+impl From<Result<(), stt::ort_accel::OrtFallback>> for OnnxAccelStatus {
+    fn from(outcome: Result<(), stt::ort_accel::OrtFallback>) -> Self {
+        use stt::ort_accel::OrtFallback;
+        let (fallback, detail) = match outcome {
+            Ok(()) => (None, None),
+            Err(OrtFallback::NoCudaBuild) => (Some(OnnxFallbackReason::NoCudaBuild), None),
+            Err(OrtFallback::GpuOff) => (Some(OnnxFallbackReason::GpuOff), None),
+            Err(OrtFallback::NoNvidia) => (Some(OnnxFallbackReason::NoNvidia), None),
+            Err(OrtFallback::ProviderUnavailable(e)) => {
+                (Some(OnnxFallbackReason::ProviderUnavailable), Some(e))
+            }
+        };
+        Self {
+            cuda: fallback.is_none(),
+            fallback,
+            detail,
+        }
+    }
+}
+
 use stt::{capture_secs, EngineSlots, SttEngine};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -1829,6 +1874,17 @@ fn get_gpu_status() -> Result<GpuStatus, String> {
     })
 }
 
+/// Execution provider the ONNX engines (Parakeet, Canary) get for `use_gpu`, with the
+/// reason when it is the CPU. The first call loads the CUDA provider to find out,
+/// hence the blocking pool.
+#[tauri::command]
+#[specta::specta]
+async fn get_onnx_accel_status(use_gpu: bool) -> Result<OnnxAccelStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || stt::ort_accel::status(use_gpu).into())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Reset GPU failure counter (allows retrying GPU after fixes)
 #[tauri::command]
 #[specta::specta]
@@ -2114,6 +2170,7 @@ pub fn run() {
             app_data::cleanup_app_data,
             get_gpu_info,
             get_gpu_status,
+            get_onnx_accel_status,
             get_runtime_status,
             get_history,
             copy_history_entry,

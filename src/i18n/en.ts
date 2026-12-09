@@ -16,10 +16,6 @@ export const en: Dict = {
     test: "Test",
   },
   window: {
-    title: "KaraokeTyper · Settings",
-    minimize: "Minimise window",
-    maximize: "Maximise window",
-    closeWithoutSaving: "Close without saving",
     saveAndClose: "Save and close",
     sectionsNav: "Settings sections",
   },

@@ -661,19 +661,10 @@ pub(crate) async fn do_start_recording(
         )
         .ok();
 
-    // The beep is played after the mic is live, with capture suppressed so it
-    // never reaches the transcription.
+    // Played once the mic is live, without waiting for it: the user may start
+    // speaking during the beep, and nothing recorded meanwhile is dropped.
     if let Some(vol) = feedback {
-        let capture = Arc::clone(&state.audio_capture);
-        set_capture_suppressed(&capture, true);
-        let _ = tokio::task::spawn_blocking(move || {
-            audio_feedback::play_start_sound_blocking(vol);
-            // Covers the poll interval and the resampler delay: the beep's tail is
-            // still on its way through the worker when playback returns.
-            std::thread::sleep(BEEP_TAIL_GUARD);
-            set_capture_suppressed(&capture, false);
-        })
-        .await;
+        audio_feedback::play_start_sound(vol);
     }
     Ok(())
 }
@@ -710,16 +701,6 @@ fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>
             tokio::time::sleep(MIC_LEVEL_INTERVAL).await;
         }
     });
-}
-
-/// Margin kept suppressed after the start beep ends (see `do_start_recording`).
-const BEEP_TAIL_GUARD: std::time::Duration = std::time::Duration::from_millis(60);
-
-fn set_capture_suppressed(capture: &Mutex<AudioCapture>, suppressed: bool) {
-    capture
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_suppressed(suppressed);
 }
 
 pub(crate) fn emit_idle(app_handle: &AppHandle, message: &str) {

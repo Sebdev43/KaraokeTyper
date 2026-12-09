@@ -19,10 +19,6 @@ export const fr = {
     test: "Tester",
   },
   window: {
-    title: "KaraokeTyper · Paramètres",
-    minimize: "Réduire la fenêtre",
-    maximize: "Agrandir la fenêtre",
-    closeWithoutSaving: "Fermer sans enregistrer",
     saveAndClose: "Enregistrer et fermer",
     sectionsNav: "Sections des paramètres",
   },

@@ -258,6 +258,13 @@ jobs:
         with:
           workspaces: src-tauri -> D:\kt
 
+      # ort-sys links ONNX Runtime / DirectML DLLs into its build dir; a copy
+      # restored from the cache makes its build script panic on fs::copy
+      # (v1.10.0, ort-sys rc.12 dynamic_link.rs:42). Drop it so it re-runs clean.
+      - name: Purge cached ort-sys build output
+        shell: pwsh
+        run: Get-ChildItem 'D:\kt\release\build' -Filter 'ort-sys-*' -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -276,7 +283,7 @@ jobs:
     needs: create-release
     # Note: Intel (x86_64) build disabled - macos-13 runner unavailable
     # Most modern Macs use Apple Silicon (ARM64)
-    runs-on: macos-14
+    runs-on: macos-15  # macos-14 retired by GitHub (2026-12: "configuration not supported")
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -310,7 +317,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # bundle_dmg.sh drives Finder through AppleScript to lay out the DMG window.
           # GitHub's macOS provisioner update (June 2025) made that call time out on the
-          # runners — including macos-14, which this job already pins, so pinning is not
+          # runners — including the macOS image this job pins, so pinning is not
           # the answer. Skipping the cosmetic layout step lets the DMG build; it loses
           # the custom icon positions, not the installer.
           # tauri-apps/tauri-action#1003, #1091

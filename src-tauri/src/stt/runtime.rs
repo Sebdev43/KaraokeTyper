@@ -166,6 +166,9 @@ fn load_engine(
     model_path: &Path,
     gpu: stt::GpuChoice,
 ) -> Result<LoadedEngine, String> {
+    if matches!(engine_type, EngineType::Parakeet | EngineType::Canary) {
+        stt::ort_accel::select(gpu.use_gpu);
+    }
     let result = stt::load(engine_type, model_path, gpu);
     // GPU health only tracks Whisper: it is the backend the GPU feature accelerates,
     // and a Parakeet (ONNX, CPU) failure must not trip the GPU auto-disable. Nor

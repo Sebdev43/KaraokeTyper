@@ -115,9 +115,9 @@ export const fr = {
     languageAuto: "Détection automatique",
     spokenLanguage: "Langue dictée",
     spokenLanguageHelp:
-      "La langue que Whisper transcrit. Elle n'a aucun effet sur la langue de cette fenêtre. " +
-      "Parakeet détecte seul et ne peut pas en tenir compte : nommer une langue réserve donc " +
-      "les dictées longues à Whisper.",
+      "La langue de la dictée : Whisper et Canary la reçoivent et s'y tiennent. Parakeet " +
+      "détecte seul et ne peut pas en tenir compte : nommer une langue réserve donc les " +
+      "dictées longues à Whisper. Sans effet sur la langue de cette fenêtre.",
   },
   performance: {
     title: "Performance",
@@ -126,12 +126,24 @@ export const fr = {
     detecting: "Détection...",
     cpuOnly: "CPU seul",
     vramSuffix: (amount: string) => ` (${amount} VRAM)`,
-    recommendedModel: "Modèle max recommandé pour votre GPU :",
+    recommendedModel: "Modèle Whisper max recommandé pour votre GPU :",
     vramWarning: (model: string, recommended: string) =>
       `Votre modèle actuel (${model}) risque de dépasser la capacité VRAM et provoquer des crashs. Essayez ${recommended}.`,
     currentMode: "Mode actuel",
     runningNormally: "Fonctionne normalement",
     gpuActive: "GPU actif",
+    gpuActiveCuda: "GPU actif (CUDA)",
+    providerCuda: "CUDA",
+    providerCpu: "CPU",
+    onnxFallback: {
+      no_cuda_build: () =>
+        "Pas de CUDA sur cette plateforme : Parakeet et Canary tournent sur CPU.",
+      gpu_off: () => "Accélération GPU désactivée : Parakeet et Canary tournent sur CPU.",
+      no_nvidia: () => "Aucune carte NVIDIA détectée : Parakeet et Canary tournent sur CPU.",
+      provider_unavailable: (detail: string | null) =>
+        "CUDA indisponible (CUDA 12 et cuDNN 9 introuvables ?) : Parakeet et Canary tournent sur CPU." +
+        (detail ? ` Détail : ${detail}` : ""),
+    },
     cpuMode: "Mode CPU",
     gpuDisabledAfter: (count: number) => `GPU désactivé après ${count} échecs`,
     gpuFailures: (count: number) => `${count} échec(s) GPU enregistré(s)`,
@@ -199,10 +211,13 @@ export const fr = {
       "Extension GNOME Shell pour la détection automatique des terminaux. Utilise Ctrl+Maj+V dans les terminaux et Ctrl+V ailleurs.",
     active: "Active",
     installedDisabled: "Installée (désactivée)",
+    pendingLogin: "Activée — en attente de reconnexion",
+    pendingLoginHelp:
+      "GNOME chargera l'extension à votre prochaine connexion. En attendant, la détection de secours est utilisée.",
+    enabling: "Activation…",
     notInstalled: "Non installée",
     autoDetection: "Détection automatique active",
     fallbackDetection: "Détection de secours utilisée",
-    installed: "Installée",
     installExtension: "Installer l'extension",
     confirmInstallTitle: "Extension Terminal",
     confirmInstallBody:
@@ -214,9 +229,7 @@ export const fr = {
       out_of_date:
         "Votre version de GNOME refuse cette version de l'extension. Mettez KaraokeTyper à jour.",
       user_extensions_disabled:
-        "Les extensions sont désactivées dans GNOME. Réactivez-les dans l'application Extensions (interrupteur en haut), puis cliquez sur Activer.",
-      needs_relogin:
-        "Extension activée. GNOME la chargera à votre prochaine connexion : fermez la session et reconnectez-vous quand cela vous convient.",
+        "Les extensions sont désactivées dans GNOME. Réactivez-les dans l'application Extensions (interrupteur en haut).",
       error: "GNOME n'a pas pu charger l'extension. Cliquez sur Activer pour réessayer.",
       disabled: "Extension désactivée. Cliquez sur Activer.",
     },

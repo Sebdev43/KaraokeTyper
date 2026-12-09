@@ -29,7 +29,10 @@ pub struct GnomeExtensionStatus {
     pub is_gnome: bool,
     pub is_wayland: bool,
     pub path: String,
+    /// Already in `enabled-extensions`: only GNOME Shell's next login is missing.
     pub needs_restart: bool,
+    /// Whether the "Enable" action could change anything right now.
+    pub can_enable: bool,
     pub reason: Option<GnomeExtensionReason>,
 }
 
@@ -93,6 +96,18 @@ fn reason_for(
     } else {
         Some(GnomeExtensionReason::Disabled)
     }
+}
+
+/// Whether enabling can change anything for this reason. It cannot when the
+/// extension is already enabled (waiting for login), when GNOME refuses its
+/// version, or when extensions are off globally (`enable_extension` never
+/// touches `disable-user-extensions`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn can_enable(reason: Option<GnomeExtensionReason>) -> bool {
+    matches!(
+        reason,
+        Some(GnomeExtensionReason::Disabled | GnomeExtensionReason::Error)
+    )
 }
 
 /// Whether the installed `metadata.json` differs from the bundled one.
@@ -272,6 +287,7 @@ fn current_status() -> GnomeExtensionStatus {
             .unwrap_or(false),
         path: extension_path.to_string_lossy().to_string(),
         needs_restart: reason == Some(GnomeExtensionReason::NeedsRelogin),
+        can_enable: can_enable(reason),
         reason,
     }
 }
@@ -381,6 +397,7 @@ fn not_linux_status() -> GnomeExtensionStatus {
         is_wayland: false,
         path: String::new(),
         needs_restart: false,
+        can_enable: false,
         reason: None,
     }
 }
@@ -625,6 +642,17 @@ mod pure_tests {
             ),
             Some(GnomeExtensionReason::Disabled)
         );
+    }
+
+    #[test]
+    fn enable_is_offered_only_when_it_can_change_something() {
+        use GnomeExtensionReason::*;
+        assert!(can_enable(Some(Disabled)));
+        assert!(can_enable(Some(Error)));
+        for r in [NeedsRelogin, OutOfDate, UserExtensionsDisabled] {
+            assert!(!can_enable(Some(r)), "{:?}", r);
+        }
+        assert!(!can_enable(None));
     }
 
     #[test]

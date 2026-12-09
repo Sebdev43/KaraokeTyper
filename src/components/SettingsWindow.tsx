@@ -26,6 +26,7 @@ import {
   type AppConfig,
   commands,
   type GnomeExtensionReason,
+  type OnnxAccelStatus,
   type OrphanedModel,
   type RuntimeStatus,
   type ShortcutActivation,
@@ -191,6 +192,8 @@ function SettingsWindow() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [gnomeExtReason, setGnomeExtReason] = useState<GnomeExtensionReason | null>(null);
+  const [gnomeExtCanEnable, setGnomeExtCanEnable] = useState(false);
+  const [isEnablingGnomeExt, setIsEnablingGnomeExt] = useState(false);
   const [activeSection, setActiveSection] = useState("interface");
   const inputRef = useRef<HTMLInputElement>(null);
   // The shortcut in place before a capture started, restored on Escape or blur so a
@@ -416,6 +419,7 @@ function SettingsWindow() {
         setGnomeExtEnabled(result.data.enabled);
         setIsGnomeWayland(result.data.is_gnome && result.data.is_wayland);
         setGnomeExtReason(result.data.reason);
+        setGnomeExtCanEnable(result.data.can_enable);
       } else {
         console.error("Failed to check GNOME extension:", result.error);
       }
@@ -454,6 +458,33 @@ function SettingsWindow() {
       console.error("Failed to load GPU status:", error);
     }
   }, [setGpuStatus]);
+
+  // Parakeet and Canary run through ONNX Runtime (CUDA), not Whisper's Vulkan backend:
+  // the Performance card describes whichever engine is active.
+  const onnxEngine = sttBackend === "parakeet" || sttBackend === "canary";
+  const [onnxAccel, setOnnxAccel] = useState<OnnxAccelStatus | null>(null);
+
+  useEffect(() => {
+    if (!onnxEngine) return;
+    let cancelled = false;
+    setOnnxAccel(null);
+    commands
+      .getOnnxAccelStatus(useGpuAcceleration)
+      .then((result) => {
+        if (!cancelled && result.status === "ok") setOnnxAccel(result.data);
+      })
+      .catch((error) => console.error("Failed to load ONNX acceleration status:", error));
+    return () => {
+      cancelled = true;
+    };
+  }, [onnxEngine, useGpuAcceleration]);
+
+  // Whisper needs a Vulkan/Metal GPU that has not been auto-disabled; the ONNX engines
+  // need a CUDA build and an NVIDIA card (the switch stays usable when the provider
+  // merely failed to load, so a fix can be retried).
+  const gpuToggleDisabled = onnxEngine
+    ? onnxAccel?.fallback === "no_cuda_build" || onnxAccel?.fallback === "no_nvidia"
+    : !gpuInfo?.available || gpuInfo?.disabled_by_failures;
 
   const checkOllama = useCallback(async () => {
     try {
@@ -570,6 +601,14 @@ function SettingsWindow() {
     loadGpuInfo,
     loadGpuStatus,
   ]);
+
+  // The extension state changes outside the app (Extensions app, gsettings): refresh it
+  // whenever the user comes back to this window.
+  useEffect(() => {
+    const onFocus = () => void checkGnomeExtension();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [checkGnomeExtension]);
 
   // The window is hidden, never destroyed: edits abandoned with the close button or
   // Alt+F4 would otherwise still be on screen the next time it is shown, looking saved.
@@ -843,6 +882,8 @@ function SettingsWindow() {
     }
   };
 
+  const gnomeExtNeedsRelogin = gnomeExtInstalled && gnomeExtReason === "needs_relogin";
+
   const handleInstallGnomeExtension = async () => {
     const confirmed = await confirm(t.gnome.confirmInstallBody, {
       title: t.gnome.confirmInstallTitle,
@@ -875,17 +916,20 @@ function SettingsWindow() {
 
   const handleEnableGnomeExtension = async () => {
     setIsInstallingGnomeExt(true);
+    setIsEnablingGnomeExt(true);
     try {
       const result = await commands.enableFocusedWindowExtension();
       if (result.status === "ok") {
         setGnomeExtEnabled(result.data.enabled);
         setGnomeExtReason(result.data.reason);
+        setGnomeExtCanEnable(result.data.can_enable);
       } else {
         await message(result.error, { title: t.common.error, kind: "error" });
       }
     } catch (error) {
       await message(String(error), { title: t.common.error, kind: "error" });
     } finally {
+      setIsEnablingGnomeExt(false);
       setIsInstallingGnomeExt(false);
     }
   };
@@ -1284,7 +1328,7 @@ function SettingsWindow() {
                     </div>
                     <Switch
                       id="hybrid-engine"
-                      checked={hybridEngineEnabled}
+                      checked={hybridAvailable && hybridEngineEnabled}
                       onCheckedChange={setHybridEngineEnabled}
                       disabled={!hybridAvailable}
                     />
@@ -1377,17 +1421,27 @@ function SettingsWindow() {
                         : ""}
                     </p>
                   </div>
-                  <Badge variant={gpuInfo?.available ? "default" : "secondary"}>
-                    {gpuInfo
-                      ? gpuInfo.available
-                        ? gpuInfo.backend
-                        : t.performance.cpuOnly
-                      : "..."}
-                  </Badge>
+                  {onnxEngine ? (
+                    <Badge variant={onnxAccel?.cuda ? "default" : "secondary"}>
+                      {onnxAccel
+                        ? onnxAccel.cuda
+                          ? t.performance.providerCuda
+                          : t.performance.providerCpu
+                        : "..."}
+                    </Badge>
+                  ) : (
+                    <Badge variant={gpuInfo?.available ? "default" : "secondary"}>
+                      {gpuInfo
+                        ? gpuInfo.available
+                          ? gpuInfo.backend
+                          : t.performance.cpuOnly
+                        : "..."}
+                    </Badge>
+                  )}
                 </div>
 
                 {/* VRAM Recommendation */}
-                {gpuInfo?.vram_mb && gpuInfo.recommended_model && (
+                {!onnxEngine && gpuInfo?.vram_mb && gpuInfo.recommended_model && (
                   <div className="p-2 rounded-md bg-muted/50 border border-border">
                     <p className="text-sm text-muted-foreground">
                       {t.performance.recommendedModel}{" "}
@@ -1422,8 +1476,23 @@ function SettingsWindow() {
                   </div>
                 )}
 
-                {/* Current Mode Status */}
-                {gpuStatus && (
+                {/* Current Mode Status: ONNX engines report the CUDA provider */}
+                {onnxEngine && onnxAccel && (
+                  <div className="flex items-center justify-between">
+                    <div className="space-y-1">
+                      <Label>{t.performance.currentMode}</Label>
+                      <p className="text-sm text-muted-foreground">
+                        {onnxAccel.fallback
+                          ? t.performance.onnxFallback[onnxAccel.fallback](onnxAccel.detail)
+                          : t.performance.runningNormally}
+                      </p>
+                    </div>
+                    <Badge variant={onnxAccel.cuda ? "default" : "secondary"}>
+                      {onnxAccel.cuda ? t.performance.gpuActiveCuda : t.performance.cpuMode}
+                    </Badge>
+                  </div>
+                )}
+                {!onnxEngine && gpuStatus && (
                   <div className="flex items-center justify-between">
                     <div className="space-y-1">
                       <Label>{t.performance.currentMode}</Label>
@@ -1438,7 +1507,7 @@ function SettingsWindow() {
                 )}
 
                 {/* GPU Failure Warning */}
-                {gpuInfo && gpuInfo.failure_count > 0 && (
+                {!onnxEngine && gpuInfo && gpuInfo.failure_count > 0 && (
                   <div className="flex items-center justify-between p-2 rounded-md bg-destructive/10 border border-destructive/30">
                     <div className="space-y-1">
                       <p className="text-sm text-destructive font-medium">
@@ -1478,11 +1547,11 @@ function SettingsWindow() {
                     id="gpu-acceleration"
                     checked={useGpuAcceleration}
                     onCheckedChange={setUseGpuAcceleration}
-                    disabled={!gpuInfo?.available || gpuInfo?.disabled_by_failures}
+                    disabled={gpuToggleDisabled}
                   />
                 </div>
 
-                {!gpuInfo?.available && (
+                {gpuToggleDisabled && !gpuInfo?.disabled_by_failures && (
                   <p className="text-xs text-muted-foreground">{t.performance.gpuUnavailable}</p>
                 )}
               </CardContent>
@@ -1707,9 +1776,11 @@ function SettingsWindow() {
                       >
                         {gnomeExtInstalled && gnomeExtEnabled
                           ? t.gnome.active
-                          : gnomeExtInstalled
-                            ? t.gnome.installedDisabled
-                            : t.gnome.notInstalled}
+                          : gnomeExtNeedsRelogin
+                            ? t.gnome.pendingLogin
+                            : gnomeExtInstalled
+                              ? t.gnome.installedDisabled
+                              : t.gnome.notInstalled}
                       </Badge>
                       <span className="text-sm">
                         {gnomeExtInstalled && gnomeExtEnabled
@@ -1719,27 +1790,24 @@ function SettingsWindow() {
                     </div>
 
                     <div className="flex gap-2">
-                      {gnomeExtInstalled && !gnomeExtEnabled && (
+                      {gnomeExtInstalled && gnomeExtCanEnable && (
                         <Button
                           onClick={handleEnableGnomeExtension}
                           disabled={isInstallingGnomeExt}
                           size="sm"
                         >
-                          {t.gnome.enable}
+                          {isEnablingGnomeExt ? t.gnome.enabling : t.gnome.enable}
                         </Button>
                       )}
-                      <Button
-                        onClick={handleInstallGnomeExtension}
-                        disabled={isInstallingGnomeExt || gnomeExtInstalled}
-                        variant={gnomeExtInstalled ? "outline" : "default"}
-                        size="sm"
-                      >
-                        {isInstallingGnomeExt
-                          ? t.common.installing
-                          : gnomeExtInstalled
-                            ? t.gnome.installed
-                            : t.gnome.installExtension}
-                      </Button>
+                      {!gnomeExtInstalled && (
+                        <Button
+                          onClick={handleInstallGnomeExtension}
+                          disabled={isInstallingGnomeExt}
+                          size="sm"
+                        >
+                          {isInstallingGnomeExt ? t.common.installing : t.gnome.installExtension}
+                        </Button>
+                      )}
                       {gnomeExtInstalled && (
                         <Button
                           onClick={handleRemoveGnomeExtension}
@@ -1753,9 +1821,15 @@ function SettingsWindow() {
                     </div>
                   </div>
 
-                  {gnomeExtInstalled && !gnomeExtEnabled && gnomeExtReason && (
-                    <p className="text-sm text-destructive">{t.gnome.reasons[gnomeExtReason]}</p>
+                  {gnomeExtNeedsRelogin && (
+                    <p className="text-sm text-muted-foreground">{t.gnome.pendingLoginHelp}</p>
                   )}
+                  {gnomeExtInstalled &&
+                    !gnomeExtEnabled &&
+                    gnomeExtReason &&
+                    gnomeExtReason !== "needs_relogin" && (
+                      <p className="text-sm text-destructive">{t.gnome.reasons[gnomeExtReason]}</p>
+                    )}
                 </CardContent>
               </Card>
             )}

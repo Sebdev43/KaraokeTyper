@@ -765,6 +765,10 @@ fn run_worker(
                     // and running it through VAD would risk discarding it as silence.
                     let pre_roll_len = pre_roll.len();
                     if pre_roll_len > 0 {
+                        // Part of the dictation: speech in it means the mic is live.
+                        let (head, tail) = pre_roll.as_slices();
+                        note_peak(&options.peak, head);
+                        note_peak(&options.peak, tail);
                         audio_buffer.reserve(pre_roll_len);
                         audio_buffer.extend(pre_roll.drain(..));
                         crate::dev_log!(

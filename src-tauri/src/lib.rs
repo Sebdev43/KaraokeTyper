@@ -1458,6 +1458,9 @@ async fn save_settings(
     let stt_needs_reload = old_backend != new_config.stt_backend
         || old_model != new_config.model
         || old_language != new_config.language
+        // Canary on "auto" runs in the interface language (`engine_language`).
+        || (new_config.stt_backend == stt::EngineType::Canary
+            && old_ui_language != new_config.ui_language)
         || old_model_path != new_config.model_path
         || old_use_gpu != new_config.use_gpu;
     if stt_needs_reload {

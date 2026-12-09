@@ -1624,6 +1624,9 @@ impl TextOutput {
                 crate::dev_log!("[OUTPUT] Using uinput for Ctrl+Shift+V...");
                 device.ctrl_shift_v()
             }
+            // The virtual device has no Insert key: sending Ctrl+V instead types a
+            // literal ^V in a terminal. Hand over to the next tool (ydotool).
+            PasteMethod::ShiftInsert => Err("uinput cannot send Shift+Insert".to_string()),
             _ => {
                 crate::dev_log!("[OUTPUT] Using uinput for Ctrl+V...");
                 device.ctrl_v()

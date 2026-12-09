@@ -112,8 +112,12 @@ pub fn relabel(app: &AppHandle) {
 /// Apply a pick from the tray: save it like Settings would, then tell an open
 /// Settings window so a later save there does not write the old value back.
 pub fn pick(app: &AppHandle, code: &'static str) {
+    // Serialises picks: each reads the config only after the previous one saved
+    // it, so two quick clicks never interleave their read-modify-write.
+    static PICKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _picking = PICKING.lock().await;
         let state = app.state::<crate::AppState>();
         let mut config = state
             .config

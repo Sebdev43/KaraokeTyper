@@ -45,7 +45,7 @@ typography:
 rounded:
   control: "6px"
   panel: "12px"
-  hud: "14px"
+  hud: "18px"
   pill: "9999px"
 spacing:
   xs: "4px"
@@ -126,7 +126,8 @@ components:
     backgroundColor: "{colors.glass-black}"
     textColor: "#ffffffbf"
     rounded: "{rounded.hud}"
-    padding: "10px 18px"
+    padding: "0 14px"
+    height: "36px"
     typography: "{typography.hud}"
 ---
 
@@ -146,7 +147,7 @@ Le système rejette explicitement l'« app IA » tape-à-l'œil (dégradés viol
 - Police système, hiérarchie portée par la graisse et la taille (12 / 14 / 18 px), pas de display.
 - Contrôles nets et discrets : coins de 6 px, hauteur 36 px, relief nul, anneau de focus de 3 px.
 - Cartes de réglage à coins de 12 px, bord de 1 px, ombre à peine perceptible.
-- Overlay HUD en verre noir flouté, pilule de 14 px, voyants vert / rouge / ambre : le seul verre autorisé.
+- Overlay HUD en verre noir flouté, pilule de 36 px de haut, voyants vert / rouge / ambre : le seul verre autorisé.
 
 ## 2. Colors: La console sombre
 
@@ -250,7 +251,13 @@ Nets et discrets : coins de 6 px, 36 px de haut, aucun relief, l'accent n'appara
 - **Barre de fenêtre :** 36 px, sans décorations système, zone de glissement, icône Settings en indigo, titre 14 px 500, trois boutons fantômes de 28 px.
 
 ### Recording HUD (signature)
-La pilule d'overlay : fond glass black, bord glass edge, 14 px de rayon, 10 × 18 px de marge, flou de 12 px, apparition en fondu 300 ms. À gauche un voyant de 8 px — vert « prêt » (halo vert), rouge pulsant « enregistrement » (1,2 s), ambre pulsant avec éclair « transcription » — puis un vumètre de barres de 3 px (vert/rouge/ambre) et un texte 13 px blanc à 75 %. Une seule ligne, jamais de bouton.
+La pilule d'overlay : fond glass black, bord glass edge, 36 px de haut, rayon 18 px (pilule sur une ligne, boîte arrondie quand une erreur passe sur deux), 14 px de marge, flou de 12 px. Apparition en 90 ms, disparition en 180 ms : elle doit être là à l'appui. De gauche à droite : une marque propre à chaque état, un vumètre de 7 barres de 3 px, un libellé 13 px, et pendant la dictée un bouton d'annulation de 24 px.
+
+- **Démarrage** (gris) : point, barres en pulsation lente, « Démarrage du micro… » ; dès que le micro délivre, **Écoute** (rouge) : point pulsant, barres pilotées par le niveau réel (attaque rapide, relâche lente, l'onde part du centre).
+- **Aucun son** (ambre) : barres à plat, « Aucun son capté — vérifiez le micro ».
+- **Transcription** (ambre) : éclair, barres en ondulation, nom du moteur.
+- **Terminé** (vert, coche tracée), **Annulé** (gris, croix) : 0,7 s puis fondu. **Erreur** (rouge, alerte) : la phrase qui dit quoi faire, 4 s.
+- Le bouton d'annulation équivaut à Échap et ne prend jamais le focus (fenêtre non focalisable, `tabIndex=-1`) ; c'est le seul bouton du HUD.
 
 ## 6. Do's and Don'ts
 
@@ -261,7 +268,7 @@ La pilule d'overlay : fond glass black, bord glass edge, 14 px de rayon, 10 × 1
 - **Do** rendre chaque état visible **et** lisible : un badge « Installé » vert n'existe pas, un badge indigo « Installé » oui ; une alerte rouge porte toujours un texte qui dit quoi faire.
 - **Do** garder les contrôles à 36 px de haut, 6 px de rayon, anneau de focus de 3 px ; tout se règle au clavier (Tab, flèches, Home/End).
 - **Do** écrire les libellés en langue claire — français et anglais, les deux catalogues écrits ensemble — avec une phrase de *pourquoi* ; les termes techniques (evdev, uinput, GGUF, ONNX) ne sont jamais seuls.
-- **Do** respecter `prefers-reduced-motion` : les pulsations de l'overlay et les transitions deviennent statiques.
+- **Do** respecter `prefers-reduced-motion` : les pulsations de l'overlay et les transitions deviennent statiques (le vumètre, qui est une information, continue de suivre le niveau).
 
 ### Don't:
 - **Don't** reproduire l'« app IA » tape-à-l'œil de PRODUCT.md : pas de dégradé violet, pas de verre décoratif, pas de badge ✨, pas de copy « propulsé par l'IA ».

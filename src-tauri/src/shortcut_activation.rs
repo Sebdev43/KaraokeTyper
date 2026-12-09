@@ -32,6 +32,19 @@ pub enum KeyEvent {
 pub enum Effect {
     StartRecording,
     StopRecording,
+    /// Stop the capture and throw the audio away: no transcription, no typing.
+    Discard,
+}
+
+/// What a cancel request (Escape) did to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Nothing was in progress.
+    Nothing,
+    /// A recording was live: the listener queues [`Effect::Discard`].
+    DiscardRecording,
+    /// The pipeline is already transcribing: it must drop its result instead of typing.
+    AbortProcessing,
 }
 
 /// The settings that decide transitions, read afresh for every event so a change in
@@ -185,6 +198,24 @@ impl ShortcutMachine {
         pending.map(|_| Effect::StartRecording)
     }
 
+    /// Escape: abandon the session in progress. Like a stop, a discarded recording
+    /// goes through `Processing` until the executor reports the drain, so a press
+    /// right after Escape is remembered rather than racing the capture teardown. A
+    /// press remembered during processing is forgotten with the rest.
+    pub fn on_cancel(&mut self) -> CancelOutcome {
+        match self.stage {
+            Stage::Idle => CancelOutcome::Nothing,
+            Stage::Recording(_) => {
+                self.stage = Stage::Processing { pending: None };
+                CancelOutcome::DiscardRecording
+            }
+            Stage::Processing { .. } => {
+                self.stage = Stage::Processing { pending: None };
+                CancelOutcome::AbortProcessing
+            }
+        }
+    }
+
     /// `StartRecording` could not be carried out: roll the optimistic transition back.
     pub fn on_start_failed(&mut self) {
         if self.is_recording() {
@@ -225,6 +256,30 @@ impl SharedMachine {
     #[must_use = "the listener must carry out the effect"]
     pub fn on_processing_finished(&self) -> Option<Effect> {
         self.lock().on_processing_finished()
+    }
+
+    /// Escape seen right now: queue the discard under the lock (same ordering
+    /// argument as `on_key_into`), or raise `abort` for a pipeline already running.
+    pub fn cancel_into(
+        &self,
+        effects: &tokio::sync::mpsc::UnboundedSender<Effect>,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> CancelOutcome {
+        let mut machine = self.lock();
+        let outcome = machine.on_cancel();
+        crate::dev_log!("[SHORTCUT] Escape → {:?}", outcome);
+        match outcome {
+            CancelOutcome::Nothing => {}
+            CancelOutcome::DiscardRecording => {
+                if effects.send(Effect::Discard).is_err() {
+                    crate::dev_log!("[SHORTCUT] Effect executor gone — cancel dropped");
+                }
+            }
+            CancelOutcome::AbortProcessing => {
+                abort.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        outcome
     }
 
     pub fn on_start_failed(&self) {
@@ -311,6 +366,80 @@ mod tests {
             Some(Effect::StopRecording)
         );
         assert_eq!(m.on_key(KeyEvent::Released, at(t0, 4_100), r), None);
+    }
+
+    #[test]
+    fn escape_while_recording_discards_then_drains_to_idle() {
+        let r = rules(ShortcutActivation::Toggle);
+        let t0 = Instant::now();
+        let mut m = ShortcutMachine::default();
+        assert_eq!(
+            m.on_cancel(),
+            CancelOutcome::Nothing,
+            "idle: nothing to cancel"
+        );
+        let _ = m.on_key(KeyEvent::Pressed, t0, r);
+        assert_eq!(m.on_cancel(), CancelOutcome::DiscardRecording);
+        assert!(!m.is_recording());
+        assert_eq!(
+            m.on_key(KeyEvent::Released, at(t0, 40), r),
+            None,
+            "the release of the start press ends nothing more"
+        );
+        assert_eq!(m.on_processing_finished(), None);
+        assert_eq!(m.stage, Stage::Idle);
+        assert_eq!(
+            m.on_key(KeyEvent::Pressed, at(t0, 1_000), r),
+            Some(Effect::StartRecording),
+            "the next press starts a fresh session"
+        );
+    }
+
+    #[test]
+    fn escape_while_processing_aborts_and_forgets_a_pending_press() {
+        let r = rules(ShortcutActivation::Toggle);
+        let t0 = Instant::now();
+        let mut m = ShortcutMachine::default();
+        let _ = m.on_key(KeyEvent::Pressed, t0, r);
+        assert_eq!(
+            m.on_key(KeyEvent::Pressed, at(t0, 2_000), r),
+            Some(Effect::StopRecording)
+        );
+        assert_eq!(
+            m.on_key(KeyEvent::Pressed, at(t0, 2_500), r),
+            None,
+            "remembered"
+        );
+        assert_eq!(m.on_cancel(), CancelOutcome::AbortProcessing);
+        assert_eq!(
+            m.on_processing_finished(),
+            None,
+            "the remembered press went with the cancel"
+        );
+        assert_eq!(m.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn cancel_into_queues_the_discard_or_raises_the_abort_flag() {
+        let r = rules(ShortcutActivation::Toggle);
+        let shared = SharedMachine::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        shared.on_key_into(KeyEvent::Pressed, r, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(Effect::StartRecording));
+        assert_eq!(
+            shared.cancel_into(&tx, &abort),
+            CancelOutcome::DiscardRecording
+        );
+        assert_eq!(rx.try_recv().ok(), Some(Effect::Discard));
+        assert!(!abort.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            shared.cancel_into(&tx, &abort),
+            CancelOutcome::AbortProcessing,
+            "still draining the discard"
+        );
+        assert!(abort.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(rx.try_recv().is_err(), "an abort queues nothing");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::resampler::AudioResampler;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, RingBuffer};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,10 @@ use crate::vad::{SmoothedVad, VadFrame, VoiceActivityDetector, SILERO_FRAME_SAMP
 // ── Commands processed by the worker thread ──────────────────────────────────
 
 enum Cmd {
-    Start,
+    /// Begin a dictation. The sender fires once, on the first real sample captured
+    /// for it: "the stream is playing" is not "the mic is live" (Bluetooth and some
+    /// USB devices take seconds to deliver their first callback).
+    Start(mpsc::Sender<()>),
     Stop(mpsc::Sender<Vec<f32>>),
     Shutdown,
 }
@@ -71,6 +74,7 @@ fn scopeguard<T, F: FnOnce(T)>(value: T, f: F) -> ScopeGuard<T, F> {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Validate device names to prevent command injection via pactl
+#[cfg(target_os = "linux")]
 fn is_valid_device_name(name: &str) -> bool {
     name.chars()
         .all(|c| c.is_alphanumeric() || "_.:-,=".contains(c))
@@ -84,14 +88,106 @@ const STALLED_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest a dictation can plausibly hold the capture. Past this, a claim left
 /// behind by a caller that never stopped is taken over rather than blocking
 /// every later dictation.
-const MAX_DICTATION: Duration = Duration::from_secs(600);
+pub(crate) const MAX_DICTATION: Duration = Duration::from_secs(600);
 
 /// Same, before the first sample ever arrived: some devices (Bluetooth HFP) take a few
 /// seconds to start delivering, and giving up early would waste the warm-up open.
-const STARTUP_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STARTUP_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Delay before auto-closing the stream after recording stops (releases mic device)
-const STREAM_AUTO_CLOSE_SECS: u64 = 10;
+/// Idle time after a dictation before a Bluetooth stream is released (hands the
+/// headset back to its high-quality profile). Long enough that dictations in a row
+/// stay warm: reopening a Bluetooth input costs seconds.
+const BT_IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+/// Grace a `Cmd::Stop` gives a stream that delivered nothing this session yet.
+///
+/// A stream that never delivered is still opening (ALSA/Bluetooth take 2 s+), so it
+/// gets the whole startup allowance; a warm one only needs to flush its last chunk.
+fn stop_grace(ever_received: bool) -> Duration {
+    if ever_received {
+        Duration::from_millis(500)
+    } else {
+        STARTUP_STREAM_TIMEOUT
+    }
+}
+
+/// How long `StopHandle::wait` waits for the worker: the longest grace plus slack.
+const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What the worker needs from its owner besides audio and commands.
+struct WorkerOptions {
+    /// While set, recorded samples are dropped (the start beep is playing).
+    suppress: Arc<AtomicBool>,
+    /// Release the device after this long idle following a dictation.
+    idle_close: Option<Duration>,
+    /// Display level (0..=1, `f32` bits) of the last chunk recorded; 0 when idle.
+    level: Arc<AtomicU32>,
+    /// Peak amplitude (`f32` bits) the device delivered this dictation, before the
+    /// VAD; [`NO_PEAK`] until it delivers anything. See [`is_digital_silence`].
+    peak: Arc<AtomicU32>,
+}
+
+/// `peak` before the device has delivered a single sample this dictation.
+const NO_PEAK: u32 = 0xBF80_0000; // -1.0_f32
+
+/// Below one step of 16-bit PCM: no real microphone, however quiet the room,
+/// stays under it for a whole dictation. Only a muted input or a source that
+/// sends zeros (wrong default device, privacy switch) does.
+const DIGITAL_SILENCE_PEAK: f32 = 1.0 / 32_768.0;
+
+/// Whether a dictation's input was digital silence: samples arrived, and none rose
+/// above one 16-bit step. `None` (nothing arrived) is a different failure — the
+/// stream never delivered — and is not reported as a silent microphone.
+#[must_use]
+pub fn is_digital_silence(peak: Option<f32>) -> bool {
+    peak.is_some_and(|p| p < DIGITAL_SILENCE_PEAK)
+}
+
+/// Payload of the `mic-silent` event, emitted when a dictation's input was
+/// digital silence (see [`is_digital_silence`]). The dictation then ends with the
+/// usual "no audio" error; this event says why.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct MicSilentEvent {
+    /// Length of the silent capture, in seconds.
+    pub duration_secs: f32,
+}
+
+/// Raise `peak` to the loudest sample of `samples`.
+fn note_peak(peak: &AtomicU32, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let loudest = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+    // Only the worker writes it, so a plain load/store pair cannot lose an update.
+    // NO_PEAK reads as -1.0, below any real peak.
+    if loudest > f32::from_bits(peak.load(Ordering::Relaxed)) {
+        peak.store(loudest.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Root mean square of `samples`; 0 for an empty slice.
+#[must_use]
+pub fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = samples.iter().map(|s| s * s).sum();
+    (sum / samples.len() as f32).sqrt()
+}
+
+/// Level floor of the meter: anything quieter reads as silence.
+const LEVEL_FLOOR_DB: f32 = -60.0;
+
+/// Map an RMS amplitude to a 0..=1 meter position on a log (dB) scale, so speech
+/// at a normal distance fills the bars instead of barely moving them.
+#[must_use]
+pub fn display_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0)
+}
 
 /// Seconds of device-rate audio the ring between the cpal callback and the worker can
 /// hold before the callback starts dropping samples: allocated once, under a megabyte
@@ -118,9 +214,42 @@ pub fn needs_reopen(
     stream_failed: bool,
     opened_device: Option<&str>,
     wanted_device: Option<&str>,
+    preferred_back: bool,
 ) -> bool {
-    !worker_alive || stream_failed || opened_device != wanted_device
+    !worker_alive || stream_failed || opened_device != wanted_device || preferred_back
 }
+
+/// What the UI is told about the microphone the worker opened (`audio-device` event).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceNotice {
+    /// The preferred device is missing: `using` stands in for it.
+    Fallback { wanted: String, using: String },
+    /// No microphone could be opened at all.
+    NoMicrophone,
+    /// Back on the preferred device after a fallback.
+    Restored,
+}
+
+/// What a freshly resolved worker reports, given the preference the previous worker
+/// stood in for. Edge-triggered so a respawn on the same stand-in (idle close, stream
+/// error) does not repeat the notice, while a switch to another missing device does.
+fn device_notice(
+    was_fallback_for: Option<&str>,
+    fallback_from: Option<&str>,
+    using: impl FnOnce() -> String,
+) -> Option<DeviceNotice> {
+    match (fallback_from, was_fallback_for) {
+        (Some(wanted), previous) if previous != Some(wanted) => Some(DeviceNotice::Fallback {
+            wanted: wanted.to_owned(),
+            using: using(),
+        }),
+        (None, Some(_)) => Some(DeviceNotice::Restored),
+        _ => None,
+    }
+}
+
+pub type DeviceNotifier = Arc<dyn Fn(DeviceNotice) + Send + Sync>;
 
 /// How long the worker waits for a command before draining the ring again — the upper
 /// bound on how long fresh audio waits before the worker sees it.
@@ -158,10 +287,22 @@ pub struct AudioCapture {
     /// The device the live worker was opened on, so a device change that had to
     /// wait for a dictation to end is picked up at the next one.
     opened_device: Mutex<Option<String>>,
-    /// Whether current device is Bluetooth (for auto-close logic)
-    is_bluetooth: AtomicBool,
-    /// Generation counter for Bluetooth auto-close timer
-    stop_generation: Arc<AtomicU64>,
+    /// Set while the start beep plays: the worker drops what it records meanwhile,
+    /// so the beep never reaches the transcription.
+    suppress: Arc<AtomicBool>,
+    /// Meter level published by the worker while recording (see `level`).
+    level: Arc<AtomicU32>,
+    /// Peak of the dictation in progress or just ended (see `session_peak`).
+    peak: Arc<AtomicU32>,
+    /// Whether the live worker runs on a stand-in because the preferred device was
+    /// missing when it opened (the preference it stands in for): the next dictation
+    /// reopens once that device is back.
+    fallback_for: Arc<Mutex<Option<String>>>,
+    /// Whether the preferred device was listed at the last check made while on a
+    /// fallback, so only its return (absent, then present) triggers a reopen.
+    preferred_seen: Arc<AtomicBool>,
+    /// Told when the worker falls back from, or returns to, the preferred device.
+    device_notifier: Option<DeviceNotifier>,
 }
 
 impl AudioCapture {
@@ -175,9 +316,27 @@ impl AudioCapture {
             stream_error: Arc::new(AtomicBool::new(false)),
             session_claimed_at: Mutex::new(None),
             opened_device: Mutex::new(None),
-            is_bluetooth: AtomicBool::new(false),
-            stop_generation: Arc::new(AtomicU64::new(0)),
+            suppress: Arc::new(AtomicBool::new(false)),
+            level: Arc::new(AtomicU32::new(0)),
+            peak: Arc::new(AtomicU32::new(NO_PEAK)),
+            fallback_for: Arc::new(Mutex::new(None)),
+            preferred_seen: Arc::new(AtomicBool::new(false)),
+            device_notifier: None,
         }
+    }
+
+    /// Loudest sample the device delivered during the last dictation, before the
+    /// VAD; `None` when it delivered nothing. Read after `stop_recording`.
+    #[must_use]
+    pub fn session_peak(&self) -> Option<f32> {
+        let bits = self.peak.load(Ordering::Relaxed);
+        (bits != NO_PEAK).then(|| f32::from_bits(bits))
+    }
+
+    /// The live input level (0..=1) of the dictation in progress; 0 when idle.
+    #[must_use]
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// Set the Voice Activity Detection engine.
@@ -237,6 +396,30 @@ impl AudioCapture {
             .is_some()
     }
 
+    /// Report device fallbacks (and a missing microphone) to `notify`.
+    pub fn set_device_notifier(&mut self, notify: DeviceNotifier) {
+        self.device_notifier = Some(notify);
+    }
+
+    /// Whether the live worker stands in for a preferred device that was missing.
+    #[must_use]
+    pub fn on_fallback(&self) -> bool {
+        self.fallback_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Whether the preferred device just came back, given whether it is listed now.
+    /// Edge-triggered: a device listed but not openable is retried only once it has
+    /// disappeared and come back, never on every dictation.
+    #[must_use]
+    pub fn preferred_returned(&self, present_now: bool) -> bool {
+        self.on_fallback()
+            && !self.preferred_seen.swap(present_now, Ordering::SeqCst)
+            && present_now
+    }
+
     /// The device the current worker was opened on.
     #[must_use]
     pub fn opened_device(&self) -> Option<String> {
@@ -282,11 +465,15 @@ impl AudioCapture {
         *self.opened_device.lock().unwrap_or_else(|e| e.into_inner()) =
             device_name.map(str::to_owned);
 
-        // Track if this is a Bluetooth device (for auto-close logic)
-        let is_bt = device_name
-            .map(|n| n.starts_with("bluez_input."))
-            .unwrap_or(false);
-        self.is_bluetooth.store(is_bt, Ordering::Relaxed);
+        // Bluetooth inputs are released after a while idle. The worker decides it
+        // itself, between commands, so a Start can never race the close.
+        let is_bt = device_name.is_some_and(|n| n.starts_with("bluez_input."));
+        let options = WorkerOptions {
+            suppress: Arc::clone(&self.suppress),
+            idle_close: is_bt.then_some(BT_IDLE_CLOSE),
+            level: Arc::clone(&self.level),
+            peak: Arc::clone(&self.peak),
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
 
@@ -295,6 +482,15 @@ impl AudioCapture {
         let is_open = Arc::clone(&self.is_open);
         let stream_error = Arc::clone(&self.stream_error);
         let device_name_owned = device_name.map(|s| s.to_string());
+        let fallback_for = Arc::clone(&self.fallback_for);
+        // What the worker being replaced stood in for: the UI was told then, a
+        // respawn on the same stand-in must not repeat the notice.
+        let was_fallback_for = fallback_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let preferred_seen = Arc::clone(&self.preferred_seen);
+        let notifier = self.device_notifier.clone();
 
         let worker = std::thread::spawn(move || {
             // Guard: ensure is_open is always set to false on exit (normal or panic)
@@ -305,9 +501,32 @@ impl AudioCapture {
 
             // ── Step 1: Resolve device (can be slow for ALSA) ──
             let device = match resolve_device(device_name_owned.as_deref()) {
-                Ok(d) => d,
+                Ok(resolved) => {
+                    if let Some(wanted) = &resolved.fallback_from {
+                        // Listed but not openable (busy, A2DP-only headset) counts as
+                        // seen: only a later disappear-and-return triggers a retry.
+                        // Stored before the fallback is published, so a start in
+                        // between never reads a stale `preferred_seen`.
+                        preferred_seen
+                            .store(preferred_device_present(Some(wanted)), Ordering::SeqCst);
+                    }
+                    *fallback_for.lock().unwrap_or_else(|e| e.into_inner()) =
+                        resolved.fallback_from.clone();
+                    let notice = device_notice(
+                        was_fallback_for.as_deref(),
+                        resolved.fallback_from.as_deref(),
+                        || resolved.device.name().unwrap_or_else(|_| "unknown".into()),
+                    );
+                    if let (Some(notify), Some(notice)) = (&notifier, notice) {
+                        notify(notice);
+                    }
+                    resolved.device
+                }
                 Err(e) => {
                     crate::dev_log!("[AUDIO/WORKER] Failed to resolve device: {}", e);
+                    if let Some(notify) = &notifier {
+                        notify(DeviceNotice::NoMicrophone);
+                    }
                     return;
                 }
             };
@@ -380,7 +599,15 @@ impl AudioCapture {
             );
 
             // ── Step 4: Worker loop — process samples + commands ──
-            run_worker(vad, consumer, overrun, cmd_rx, actual_rate, target_rate);
+            run_worker(
+                vad,
+                consumer,
+                overrun,
+                cmd_rx,
+                actual_rate,
+                target_rate,
+                &options,
+            );
 
             // The worker no longer accepts commands: say so before the stream teardown
             // below, so a PTT cannot land in between. (_guard repeats it on any exit,
@@ -420,17 +647,23 @@ impl AudioCapture {
     }
 
     /// Start recording — sends `Cmd::Start` to the worker (instant).
-    /// The worker clears its buffer and begins accumulating samples.
-    pub fn start_recording(&self) -> Result<(), String> {
-        // Cancel any pending Bluetooth auto-close timer
-        self.stop_generation.fetch_add(1, Ordering::SeqCst);
-
+    ///
+    /// The returned receiver gets `()` once the first real sample of this dictation
+    /// is captured; it disconnects if the worker stops or dies before that.
+    pub fn start_recording(&self) -> Result<mpsc::Receiver<()>, String> {
+        self.suppress.store(false, Ordering::SeqCst);
         let tx = self.cmd_tx.as_ref().ok_or("Audio worker not running")?;
-        tx.send(Cmd::Start)
+        let (ready_tx, ready_rx) = mpsc::channel();
+        tx.send(Cmd::Start(ready_tx))
             .map_err(|_| "Audio worker channel closed".to_string())?;
 
         crate::dev_log!("[AUDIO/CPAL] Start command sent to worker");
-        Ok(())
+        Ok(ready_rx)
+    }
+
+    /// Drop (or stop dropping) what the worker records: covers the start beep.
+    pub fn set_suppressed(&self, suppressed: bool) {
+        self.suppress.store(suppressed, Ordering::SeqCst);
     }
 
     /// Send a Stop command to the worker. Returns a `StopHandle` to wait for results.
@@ -446,32 +679,7 @@ impl AudioCapture {
         tx.send(Cmd::Stop(reply_tx))
             .map_err(|_| "Audio worker channel closed".to_string())?;
 
-        // Schedule Bluetooth auto-close if applicable
-        if self.is_bluetooth.load(Ordering::Relaxed) {
-            let gen = self.stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let gen_ref = Arc::clone(&self.stop_generation);
-            let is_open = Arc::clone(&self.is_open);
-            let cmd_tx = self.cmd_tx.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(STREAM_AUTO_CLOSE_SECS));
-                if gen_ref.load(Ordering::SeqCst) == gen && is_open.load(Ordering::SeqCst) {
-                    if let Some(tx) = cmd_tx {
-                        let _ = tx.send(Cmd::Shutdown);
-                    }
-                    is_open.store(false, Ordering::SeqCst);
-                    crate::dev_log!(
-                        "[AUDIO/CPAL] BT auto-close: sent Shutdown after {}s idle",
-                        STREAM_AUTO_CLOSE_SECS
-                    );
-                }
-            });
-
-            crate::dev_log!(
-                "[AUDIO/CPAL] Will auto-close in {}s if idle (BT device)",
-                STREAM_AUTO_CLOSE_SECS
-            );
-        }
-
+        self.suppress.store(false, Ordering::SeqCst);
         Ok(StopHandle { reply_rx })
     }
 }
@@ -483,11 +691,12 @@ pub struct StopHandle {
 }
 
 impl StopHandle {
-    /// Wait for the worker to return the audio buffer (blocks up to 5s).
+    /// Wait for the worker to return the audio buffer. Blocking (up to
+    /// `STOP_REPLY_TIMEOUT`): call it from `spawn_blocking`.
     pub fn wait(self) -> Result<Vec<f32>, String> {
         let audio_data = self
             .reply_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(STOP_REPLY_TIMEOUT)
             .map_err(|_| "Timeout waiting for audio data from worker".to_string())?;
 
         crate::dev_log!(
@@ -537,7 +746,11 @@ fn run_worker(
     cmd_rx: mpsc::Receiver<Cmd>,
     actual_rate: u32,
     target_rate: u32,
+    options: &WorkerOptions,
 ) {
+    let mut ready_tx: Option<mpsc::Sender<()>> = None;
+    // Set when a dictation ends; the idle auto-close counts from here.
+    let mut idle_since: Option<Instant> = None;
     let mut audio_buffer: Vec<f32> = Vec::new();
     let mut frame_accumulator: Vec<f32> = Vec::new();
     let mut recording = false;
@@ -583,6 +796,11 @@ fn run_worker(
                 // needs a full FFT block before it emits anything, and a Stop in
                 // that window must still wait for the device (see `Cmd::Stop`).
                 captured_this_session |= !samples.is_empty();
+                if captured_this_session {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
                 if !first_callback_logged {
                     crate::dev_log!(
                         "[AUDIO/WORKER] First audio chunk while recording: {} samples ({} captured)",
@@ -591,7 +809,14 @@ fn run_worker(
                     );
                     first_callback_logged = true;
                 }
-                process_audio(samples, &vad, &mut frame_accumulator, &mut audio_buffer);
+                note_peak(&options.peak, samples);
+                if !samples.is_empty() {
+                    let level = display_level(rms(samples));
+                    options.level.store(level.to_bits(), Ordering::Relaxed);
+                }
+                if !options.suppress.load(Ordering::SeqCst) {
+                    process_audio(samples, &vad, &mut frame_accumulator, &mut audio_buffer);
+                }
             } else if pre_roll_capacity > 0 {
                 // Not recording: keep the last PRE_ROLL_MS of audio as pre-roll.
                 for &s in samples.iter() {
@@ -612,11 +837,14 @@ fn run_worker(
         };
         for cmd in first.into_iter().chain(cmd_rx.try_iter()) {
             match cmd {
-                Cmd::Start => {
+                Cmd::Start(ready) => {
+                    ready_tx = Some(ready);
+                    idle_since = None;
                     audio_buffer.clear();
                     frame_accumulator.clear();
                     recording = true;
                     captured_this_session = false;
+                    options.peak.store(NO_PEAK, Ordering::Relaxed);
                     first_callback_logged = false;
 
                     // Deliberately NOT resetting the resampler here, unlike Handy, whose
@@ -639,6 +867,10 @@ fn run_worker(
                     // and running it through VAD would risk discarding it as silence.
                     let pre_roll_len = pre_roll.len();
                     if pre_roll_len > 0 {
+                        // Part of the dictation: speech in it means the mic is live.
+                        let (head, tail) = pre_roll.as_slices();
+                        note_peak(&options.peak, head);
+                        note_peak(&options.peak, tail);
                         audio_buffer.reserve(pre_roll_len);
                         audio_buffer.extend(pre_roll.drain(..));
                         crate::dev_log!(
@@ -654,19 +886,22 @@ fn run_worker(
                     // Note: recording=false is set before the wait intentionally.
                     // New Cmd::Start during the wait is deferred to the next loop iteration.
                     let was_recording = std::mem::replace(&mut recording, false);
+                    options.level.store(0, Ordering::Relaxed);
 
                     // First-PTT race fix: if buffer is empty, wait for audio to arrive.
                     // On first PTT, ALSA can take 2s+ to open. Both Start and Stop
                     // queue before the stream produces any samples, resulting in 0 audio.
-                    // Wait up to 500ms for the first chunk — instant on subsequent PTTs.
+                    // Wait up to `stop_grace` for the first chunk — instant on warm PTTs.
                     // An unpaired Stop (a second one, or one for a session another
                     // path already ended) must not spend the grace window pulling
                     // idle-time audio into a buffer and returning it as a dictation.
                     if was_recording && !captured_this_session {
+                        let grace = stop_grace(ever_received);
                         crate::dev_log!(
-                            "[AUDIO/WORKER] Nothing captured yet on Stop — waiting up to 500ms for audio..."
+                            "[AUDIO/WORKER] Nothing captured yet on Stop — waiting up to {:?} for audio...",
+                            grace
                         );
-                        let deadline = Instant::now() + Duration::from_millis(500);
+                        let deadline = Instant::now() + grace;
                         let mut data_received = false;
                         while Instant::now() < deadline {
                             if drain_ring(&mut consumer, &mut resampler, &mut converted) == 0 {
@@ -683,7 +918,10 @@ fn run_worker(
                             // needs a full FFT block before it emits anything, and the
                             // first pass after a reset always emits zero. Breaking on
                             // "audio arrived" would end this wait having captured nothing.
+                            note_peak(&options.peak, &converted);
                             if !converted.is_empty() {
+                                ever_received = true;
+                                last_audio = Instant::now();
                                 data_received = true;
                                 captured_this_session = true;
                                 break;
@@ -719,6 +957,8 @@ fn run_worker(
                     // Flush VAD accumulator — process any remaining partial frame
                     flush_vad_accumulator(&vad, &mut frame_accumulator, &mut audio_buffer);
 
+                    // Not ready by now: the start waiting on it learns so at once.
+                    ready_tx = None;
                     let samples = std::mem::take(&mut audio_buffer);
                     crate::dev_log!(
                         "[AUDIO/WORKER] Stop: returning {} samples ({:.2}s)",
@@ -726,6 +966,10 @@ fn run_worker(
                         samples.len() as f32 / 16000.0
                     );
                     let _ = reply_tx.send(samples);
+                    // Counted from the reply, not the Stop: the grace above can be long.
+                    if was_recording {
+                        idle_since = Some(Instant::now());
+                    }
                 }
                 Cmd::Shutdown => {
                     crate::dev_log!("[AUDIO/WORKER] Shutdown command received");
@@ -742,6 +986,14 @@ fn run_worker(
         } else {
             STARTUP_STREAM_TIMEOUT
         };
+        if !recording
+            && options
+                .idle_close
+                .is_some_and(|d| idle_since.is_some_and(|t| t.elapsed() >= d))
+        {
+            crate::dev_log!("[AUDIO/WORKER] Idle after dictation — releasing device");
+            return;
+        }
         if !recording && last_audio.elapsed() >= timeout {
             crate::dev_log!(
                 "[AUDIO/WORKER] No audio for {:?} while idle — releasing device",
@@ -833,82 +1085,216 @@ fn flush_vad_accumulator(
 
 // ── Device resolution (extracted for worker thread) ──────────────────────────
 
-fn resolve_device(device_name: Option<&str>) -> Result<cpal::Device, String> {
-    let host = cpal::default_host();
+/// The device the worker opened, and the preferred one it stands in for when the
+/// preferred one could not be opened.
+struct ResolvedDevice {
+    device: cpal::Device,
+    fallback_from: Option<String>,
+}
 
+/// What the user asked for, or `None` when they asked for the system default.
+fn preferred_name(device_name: Option<&str>) -> Option<&str> {
     match device_name {
-        None | Some("pipewire") | Some("default") | Some("") => {
-            crate::dev_log!("[AUDIO/WORKER] Using default input device (fast path)");
-            host.default_input_device()
-                .ok_or("No default input device available".to_string())
-        }
-        Some(name) if name.starts_with("plughw:") => {
-            crate::dev_log!("[AUDIO/WORKER] Opening ALSA device: {}", name);
-            let found = host
-                .input_devices()
-                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                .find(|d| d.name().map(|n| n == name).unwrap_or(false));
+        None | Some("pipewire" | "default" | "") => None,
+        Some(name) => Some(name),
+    }
+}
 
-            match found {
-                Some(dev) => Ok(dev),
-                None => Err(format!(
-                    "ALSA device '{}' not found (not yet available?)",
-                    name
-                )),
-            }
+/// The preferred device when it is there, else the system default, else the first
+/// input the host lists. Each source is only queried when the previous one came
+/// up empty: enumeration costs 1-2 s on ALSA. The flag tells a fallback apart.
+fn first_available<D>(
+    preferred: Option<D>,
+    system_default: impl FnOnce() -> Option<D>,
+    any_input: impl FnOnce() -> Option<D>,
+) -> Option<(D, bool)> {
+    if let Some(device) = preferred {
+        return Some((device, false));
+    }
+    system_default()
+        .or_else(any_input)
+        .map(|device| (device, true))
+}
+
+/// The preference a stand-in replaces. Asking for the system default and getting
+/// another input is no fallback from the user's choice: nothing to report or retry.
+fn fallback_from(wanted: Option<&str>, fell_back: bool) -> Option<String> {
+    wanted.filter(|_| fell_back).map(str::to_owned)
+}
+
+/// Never leaves the user without a microphone while one exists: a preferred device
+/// that is unplugged (a USB webcam, a headset out of range) gives way to the system
+/// default, then to any input. The preference itself is left alone so the device is
+/// picked up again once it comes back (see `preferred_device_present`).
+fn resolve_device(device_name: Option<&str>) -> Result<ResolvedDevice, String> {
+    let host = cpal::default_host();
+    let wanted = preferred_name(device_name);
+
+    let preferred = match wanted {
+        Some(name) => open_preferred(&host, name)?,
+        None => None,
+    };
+
+    let (device, fell_back) = first_available(
+        preferred,
+        || host.default_input_device(),
+        || host.input_devices().ok().and_then(|mut d| d.next()),
+    )
+    .ok_or_else(|| "No microphone detected".to_string())?;
+
+    let fallback_from = fallback_from(wanted, fell_back);
+    if let Some(name) = &fallback_from {
+        crate::dev_log!(
+            "[AUDIO/WORKER] Preferred device '{}' unavailable, falling back to {}",
+            name,
+            device.name().unwrap_or_else(|_| "unknown".to_string())
+        );
+    }
+    Ok(ResolvedDevice {
+        device,
+        fallback_from,
+    })
+}
+
+/// Open the device the user picked, `Ok(None)` when it is not there right now.
+#[cfg(target_os = "linux")]
+fn open_preferred(host: &cpal::Host, name: &str) -> Result<Option<cpal::Device>, String> {
+    if name.starts_with("plughw:") {
+        crate::dev_log!("[AUDIO/WORKER] Opening ALSA device: {}", name);
+        return Ok(find_input_by_name(host, name));
+    }
+
+    crate::dev_log!(
+        "[AUDIO/WORKER] PipeWire source: {}, setting as default...",
+        name
+    );
+    if !is_valid_device_name(name) {
+        return Err(format!("Invalid device name: '{}'", name));
+    }
+
+    // Bluetooth: switch card to headset profile (HFP) for mic access
+    if let Some(card_name) = bluez_card_name(name) {
+        crate::dev_log!(
+            "[AUDIO/BT] Switching {} to headset-head-unit for mic access",
+            card_name
+        );
+        match std::process::Command::new("pactl")
+            .args(["set-card-profile", &card_name, "headset-head-unit"])
+            .output()
+        {
+            Ok(o) if !o.status.success() => crate::dev_log!(
+                "[AUDIO/BT] pactl set-card-profile failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => crate::dev_log!("[AUDIO/BT] Failed to run pactl: {}", e),
+            _ => {}
         }
-        Some(name) => {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // PipeWire refuses an unknown source: that refusal is how a missing one shows.
+    match std::process::Command::new("pactl")
+        .args(["set-default-source", name])
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
             crate::dev_log!(
-                "[AUDIO/WORKER] PipeWire source: {}, setting as default...",
-                name
+                "[AUDIO/WORKER] pactl set-default-source failed: {}",
+                String::from_utf8_lossy(&o.stderr)
             );
-
-            if !is_valid_device_name(name) {
-                return Err(format!("Invalid device name: '{}'", name));
-            }
-
-            // Bluetooth: switch card to headset profile (HFP) for mic access
-            if name.starts_with("bluez_input.") {
-                let mac = name
-                    .strip_prefix("bluez_input.")
-                    .and_then(|m| m.rsplitn(2, '.').last())
-                    .unwrap_or("");
-                let card_name = format!("bluez_card.{}", mac);
-                crate::dev_log!(
-                    "[AUDIO/BT] Switching {} to headset-head-unit for mic access",
-                    card_name
-                );
-                match std::process::Command::new("pactl")
-                    .args(["set-card-profile", &card_name, "headset-head-unit"])
-                    .output()
-                {
-                    Ok(o) if !o.status.success() => crate::dev_log!(
-                        "[AUDIO/BT] pactl set-card-profile failed: {}",
-                        String::from_utf8_lossy(&o.stderr)
-                    ),
-                    Err(e) => crate::dev_log!("[AUDIO/BT] Failed to run pactl: {}", e),
-                    _ => {}
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-
-            match std::process::Command::new("pactl")
-                .args(["set-default-source", name])
-                .output()
-            {
-                Ok(o) if !o.status.success() => crate::dev_log!(
-                    "[AUDIO/WORKER] pactl set-default-source failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-                Err(e) => crate::dev_log!("[AUDIO/WORKER] Failed to run pactl: {}", e),
-                _ => {}
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            crate::dev_log!("[AUDIO/WORKER] Opening CPAL default (routed to PipeWire source)");
-            host.default_input_device()
-                .ok_or("No default input device available".to_string())
+            return Ok(None);
+        }
+        Err(e) => {
+            crate::dev_log!("[AUDIO/WORKER] Failed to run pactl: {}", e);
+            return Ok(None);
         }
     }
+    std::thread::sleep(Duration::from_millis(100));
+    crate::dev_log!("[AUDIO/WORKER] Opening CPAL default (routed to PipeWire source)");
+    Ok(host.default_input_device())
+}
+
+/// Open the device the user picked, `Ok(None)` when it is not there right now.
+/// Elsewhere the names offered in settings are cpal's own, so they are matched as is.
+#[cfg(not(target_os = "linux"))]
+fn open_preferred(host: &cpal::Host, name: &str) -> Result<Option<cpal::Device>, String> {
+    crate::dev_log!("[AUDIO/WORKER] Opening input device: {}", name);
+    Ok(find_input_by_name(host, name))
+}
+
+fn find_input_by_name(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    host.input_devices()
+        .ok()?
+        .find(|d| d.name().is_ok_and(|n| n == name))
+}
+
+#[cfg(target_os = "linux")]
+fn bluez_card_name(source: &str) -> Option<String> {
+    let mac = source
+        .strip_prefix("bluez_input.")?
+        .rsplitn(2, '.')
+        .last()?;
+    Some(format!("bluez_card.{}", mac))
+}
+
+#[cfg(target_os = "linux")]
+/// ALSA card id inside `plughw:CARD=<id>,DEV=<n>`.
+fn alsa_card_id(device: &str) -> Option<&str> {
+    device
+        .strip_prefix("plughw:CARD=")?
+        .split(',')
+        .next()
+        .filter(|id| !id.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+/// Card ids listed in `/proc/asound/cards` (` 1 [Generic        ]: HDA-Intel - ...`).
+fn alsa_card_ids(cards: &str) -> impl Iterator<Item = &str> {
+    cards.lines().filter_map(|line| {
+        let (_, rest) = line.split_once('[')?;
+        let (id, _) = rest.split_once(']')?;
+        Some(id.trim())
+    })
+}
+
+/// Whether the preferred device is back, checked before each dictation while the
+/// worker runs on a fallback. Cheap where it can be: a file read for ALSA cards.
+#[must_use]
+pub fn preferred_device_present(device_name: Option<&str>) -> bool {
+    let Some(name) = preferred_name(device_name) else {
+        return false;
+    };
+    preferred_present_on_host(name)
+}
+
+#[cfg(target_os = "linux")]
+fn preferred_present_on_host(name: &str) -> bool {
+    if let Some(card) = alsa_card_id(name) {
+        return std::fs::read_to_string("/proc/asound/cards")
+            .is_ok_and(|cards| alsa_card_ids(&cards).any(|id| id == card));
+    }
+    // A Bluetooth headset only exposes its source once in HFP: the card is what tells
+    // it is connected, and opening it switches the profile.
+    let (listing, wanted) = match bluez_card_name(name) {
+        Some(card) => ("cards", card),
+        None => ("sources", name.to_string()),
+    };
+    std::process::Command::new("pactl")
+        .args(["list", "short", listing])
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.split('\t').nth(1) == Some(wanted.as_str()))
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preferred_present_on_host(name: &str) -> bool {
+    find_input_by_name(&cpal::default_host(), name).is_some()
 }
 
 // ── Config negotiation (extracted for worker thread) ─────────────────────────
@@ -964,22 +1350,44 @@ mod tests {
         producer: rtrb::Producer<f32>,
         cmd_tx: mpsc::Sender<Cmd>,
         handle: std::thread::JoinHandle<()>,
+        level: Arc<AtomicU32>,
+        peak: Arc<AtomicU32>,
     }
 
     impl WorkerUnderTest {
         fn spawn() -> Self {
+            Self::spawn_with(Arc::new(AtomicBool::new(false)), None)
+        }
+
+        fn spawn_with(suppress: Arc<AtomicBool>, idle_close: Option<Duration>) -> Self {
             let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity(16_000));
             let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
             let vad = Arc::new(Mutex::new(None));
             let overrun = Arc::new(AtomicU64::new(0));
+            let options = WorkerOptions {
+                suppress,
+                idle_close,
+                level: Arc::new(AtomicU32::new(0)),
+                peak: Arc::new(AtomicU32::new(NO_PEAK)),
+            };
+            let level = Arc::clone(&options.level);
+            let peak = Arc::clone(&options.peak);
             let handle = std::thread::spawn(move || {
-                run_worker(vad, consumer, overrun, cmd_rx, 16_000, 16_000);
+                run_worker(vad, consumer, overrun, cmd_rx, 16_000, 16_000, &options);
             });
             Self {
                 producer,
                 cmd_tx,
                 handle,
+                level,
+                peak,
             }
+        }
+
+        fn start(&self) -> mpsc::Receiver<()> {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            self.cmd_tx.send(Cmd::Start(ready_tx)).expect("send Start");
+            ready_rx
         }
 
         fn feed_silence(&mut self) {
@@ -992,6 +1400,18 @@ mod tests {
                 rest.is_empty(),
                 "test ring must take the whole feed — worker not draining?"
             );
+        }
+
+        /// Block until the worker has taken everything fed so far and finished that
+        /// pass (it commits the ring before processing), so a test can flip shared
+        /// flags knowing which samples saw which value.
+        fn wait_drained(&self) {
+            let deadline = Instant::now() + SLACK;
+            while self.producer.slots() < self.producer.buffer().capacity() {
+                assert!(Instant::now() < deadline, "worker did not drain the ring");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(RING_POLL_INTERVAL * 2);
         }
 
         fn exits_within(&self, timeout: Duration) -> bool {
@@ -1028,20 +1448,200 @@ mod tests {
     #[test]
     fn reopen_is_decided_on_the_worker_and_the_device_it_holds() {
         // Nothing running: open.
-        assert!(needs_reopen(false, false, None, None));
+        assert!(needs_reopen(false, false, None, None, false));
         // Live worker on the wanted device, nothing reported: leave it alone. This
         // is the case the claim protects — reopening here kills the dictation.
-        assert!(!needs_reopen(true, false, Some("mic-a"), Some("mic-a")));
+        assert!(!needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // Enumerating (worker alive, nothing reported) on the wanted device: the
         // Start is already queued on it, do not respawn.
-        assert!(!needs_reopen(true, false, Some("mic-a"), Some("mic-a")));
+        assert!(!needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // A reported failure does justify a respawn.
-        assert!(needs_reopen(true, true, Some("mic-a"), Some("mic-a")));
+        assert!(needs_reopen(
+            true,
+            true,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // A device change the settings window deferred is picked up here.
-        assert!(needs_reopen(true, false, Some("mic-a"), Some("mic-b")));
-        assert!(needs_reopen(true, false, None, Some("mic-b")));
+        assert!(needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-b"),
+            false
+        ));
+        assert!(needs_reopen(true, false, None, Some("mic-b"), false));
         // A worker that died must be replaced whatever the device says.
-        assert!(needs_reopen(false, false, Some("mic-a"), Some("mic-a")));
+        assert!(needs_reopen(
+            false,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
+        // Running on a stand-in while the preferred device came back: reopen on it.
+        assert!(needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            true
+        ));
+    }
+
+    #[test]
+    fn the_preferred_device_wins_and_no_other_source_is_queried() {
+        let picked = first_available(
+            Some("webcam"),
+            || panic!("default queried although the preferred device opened"),
+            || panic!("inputs enumerated although the preferred device opened"),
+        );
+        assert_eq!(picked, Some(("webcam", false)));
+    }
+
+    #[test]
+    fn a_missing_device_falls_back_to_the_default_then_to_any_input() {
+        assert_eq!(
+            first_available(None, || Some("default"), || panic!("enumerated")),
+            Some(("default", true))
+        );
+        assert_eq!(
+            first_available(None, || None, || Some("first")),
+            Some(("first", true))
+        );
+        assert_eq!(first_available::<&str>(None, || None, || None), None);
+    }
+
+    #[test]
+    fn default_aliases_are_not_a_preference() {
+        for alias in [None, Some(""), Some("default"), Some("pipewire")] {
+            assert_eq!(preferred_name(alias), None);
+            assert!(!preferred_device_present(alias));
+        }
+        assert_eq!(preferred_name(Some("mic")), Some("mic"));
+    }
+
+    #[test]
+    fn only_a_missed_preference_is_a_fallback() {
+        assert_eq!(
+            fallback_from(Some("webcam"), true),
+            Some("webcam".to_string())
+        );
+        assert_eq!(fallback_from(Some("webcam"), false), None);
+        assert_eq!(fallback_from(None, true), None);
+        assert_eq!(fallback_from(None, false), None);
+    }
+
+    #[test]
+    fn a_fallback_is_announced_once_and_its_end_too() {
+        let using = || "Built-in mic".to_string();
+        assert_eq!(
+            device_notice(None, Some("webcam"), using),
+            Some(DeviceNotice::Fallback {
+                wanted: "webcam".into(),
+                using: "Built-in mic".into()
+            })
+        );
+        // Respawn on the same stand-in: already said.
+        assert_eq!(
+            device_notice(Some("webcam"), Some("webcam"), || panic!("named again")),
+            None
+        );
+        // Switched to another missing device: say which one now.
+        assert_eq!(
+            device_notice(Some("webcam"), Some("headset"), using),
+            Some(DeviceNotice::Fallback {
+                wanted: "headset".into(),
+                using: "Built-in mic".into()
+            })
+        );
+        // Back on the preferred device.
+        assert_eq!(
+            device_notice(Some("webcam"), None, using),
+            Some(DeviceNotice::Restored)
+        );
+        // Nothing changed.
+        assert_eq!(device_notice(None, None, using), None);
+    }
+
+    #[test]
+    fn the_notice_serializes_as_the_overlay_expects() {
+        let json = serde_json::to_value(DeviceNotice::Fallback {
+            wanted: "w".into(),
+            using: "u".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "fallback", "wanted": "w", "using": "u"})
+        );
+        assert_eq!(
+            serde_json::to_value(DeviceNotice::NoMicrophone).unwrap(),
+            serde_json::json!({"kind": "no_microphone"})
+        );
+    }
+
+    #[test]
+    fn a_returned_preferred_device_reopens_once() {
+        let capture = AudioCapture::new(16_000);
+        *capture.fallback_for.lock().unwrap() = Some("webcam".into());
+        // Missing when the worker fell back.
+        capture.preferred_seen.store(false, Ordering::SeqCst);
+        let reopen = |present| {
+            needs_reopen(
+                true,
+                false,
+                Some("webcam"),
+                Some("webcam"),
+                capture.preferred_returned(present),
+            )
+        };
+        assert!(!reopen(false));
+        assert!(reopen(true));
+        assert!(!reopen(true));
+    }
+
+    #[test]
+    fn a_listed_but_unopenable_device_is_retried_only_after_it_returns() {
+        let capture = AudioCapture::new(16_000);
+        *capture.fallback_for.lock().unwrap() = Some("webcam".into());
+        // Listed when the worker fell back (busy, A2DP-only): no retry loop.
+        capture.preferred_seen.store(true, Ordering::SeqCst);
+        assert!(!capture.preferred_returned(true));
+        assert!(!capture.preferred_returned(true));
+        // Unplugged, then back: one retry.
+        assert!(!capture.preferred_returned(false));
+        assert!(capture.preferred_returned(true));
+        assert!(!capture.preferred_returned(true));
+        // Not on a fallback: never.
+        *capture.fallback_for.lock().unwrap() = None;
+        assert!(!capture.preferred_returned(false));
+        assert!(!capture.preferred_returned(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_card_presence_is_read_from_the_card_list() {
+        let cards = " 1 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      HD-Audio Generic at 0xfcb00000 irq 104\n 2 [U0x46d0x825     ]: USB-Audio - USB Device 0x46d:0x825\n";
+        let id = alsa_card_id("plughw:CARD=U0x46d0x825,DEV=0");
+        assert_eq!(id, Some("U0x46d0x825"));
+        assert!(alsa_card_ids(cards).any(|c| Some(c) == id));
+        assert!(!alsa_card_ids(" 1 [Generic        ]: HDA\n").any(|c| Some(c) == id));
+        assert_eq!(alsa_card_id("bluez_input.AA"), None);
+        assert_eq!(alsa_card_id("plughw:CARD=,DEV=0"), None);
     }
 
     #[test]
@@ -1106,7 +1706,7 @@ mod tests {
         // Pre-roll: captured before the press, so it lands in the buffer at Start.
         worker.feed(&[0.5; 480]);
         std::thread::sleep(Duration::from_millis(50));
-        worker.cmd_tx.send(Cmd::Start).expect("send Start");
+        let _ready = worker.start();
         std::thread::sleep(Duration::from_millis(50));
 
         // The device delivers the dictation itself only after the Stop is queued —
@@ -1183,7 +1783,7 @@ mod tests {
     fn recording_worker_stays_up_while_stalled() {
         let mut worker = WorkerUnderTest::spawn();
         worker.feed_silence();
-        worker.cmd_tx.send(Cmd::Start).expect("send Start");
+        let _ready = worker.start();
         assert!(
             !worker.exits_within(STALLED_STREAM_TIMEOUT + Duration::from_millis(600)),
             "a recording worker must wait for Cmd::Stop, not drop the captured audio"
@@ -1199,6 +1799,93 @@ mod tests {
             "once idle again the worker must release the dead stream"
         );
         worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn rms_of_a_constant_and_of_silence() {
+        assert_eq!(rms(&[]), 0.0);
+        assert_eq!(rms(&[0.0; 160]), 0.0);
+        assert!((rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_level_is_a_clamped_db_scale() {
+        assert_eq!(display_level(0.0), 0.0);
+        assert_eq!(display_level(f32::NAN), 0.0);
+        assert_eq!(display_level(1e-6), 0.0, "below the -60 dB floor");
+        assert!((display_level(1.0) - 1.0).abs() < 1e-6);
+        assert!(
+            (display_level(0.001) - 0.0).abs() < 1e-4,
+            "-60 dB is the floor"
+        );
+        assert!(
+            (display_level(0.031_622_8) - 0.5).abs() < 1e-3,
+            "-30 dB is half way"
+        );
+        assert_eq!(display_level(4.0), 1.0, "clipped input stays at full scale");
+    }
+
+    #[test]
+    fn worker_publishes_the_level_while_recording_and_clears_it_on_stop() {
+        let mut w = WorkerUnderTest::spawn();
+        let level = Arc::clone(&w.level);
+        let _ready = w.start();
+        // Fed before the Start is processed, the audio would go to the pre-roll.
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        w.feed(&[0.5; 1600]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while f32::from_bits(level.load(Ordering::Relaxed)) == 0.0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = f32::from_bits(level.load(Ordering::Relaxed));
+        assert!(seen > 0.8, "a loud feed reads near full scale, got {seen}");
+        let _ = w.stop();
+        assert_eq!(f32::from_bits(level.load(Ordering::Relaxed)), 0.0);
+        w.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        w.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn digital_silence_needs_samples_and_no_sound() {
+        assert!(
+            !is_digital_silence(None),
+            "nothing delivered is not a silent mic"
+        );
+        assert!(is_digital_silence(Some(0.0)));
+        assert!(
+            !is_digital_silence(Some(0.001)),
+            "a quiet room is not digital silence"
+        );
+    }
+
+    fn peak_after(feed: &[f32]) -> Option<f32> {
+        let mut w = WorkerUnderTest::spawn();
+        let peak = Arc::clone(&w.peak);
+        let _ready = w.start();
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        w.feed(feed);
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        let _ = w.stop();
+        w.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        w.handle.join().expect("worker panicked");
+        let bits = peak.load(Ordering::Relaxed);
+        (bits != NO_PEAK).then(|| f32::from_bits(bits))
+    }
+
+    #[test]
+    fn worker_records_the_session_peak_before_the_vad() {
+        let zeros = peak_after(&[0.0; 1600]);
+        assert!(
+            is_digital_silence(zeros),
+            "a muted mic reads as silence: {zeros:?}"
+        );
+        let mut speech = vec![0.0; 1600];
+        speech[800] = -0.25;
+        let loud = peak_after(&speech).expect("samples arrived");
+        assert!(
+            (loud - 0.25).abs() < 1e-3,
+            "peak is the loudest |sample|, got {loud}"
+        );
     }
 
     #[test]
@@ -1249,7 +1936,7 @@ mod tests {
         let pre_roll_capacity = 16_000 * PRE_ROLL_MS / 1000;
         worker.feed(&vec![0.1; pre_roll_capacity + 2_000]);
         std::thread::sleep(RING_POLL_INTERVAL * 5);
-        worker.cmd_tx.send(Cmd::Start).expect("send Start");
+        let _ready = worker.start();
         std::thread::sleep(RING_POLL_INTERVAL * 5);
         worker.feed(&[0.2; 1_600]); // recording: captured
         let samples = worker.stop(); // drains the ring before answering
@@ -1271,12 +1958,123 @@ mod tests {
         // Land the Start shortly before the release check; it must be drained and
         // honoured, not dropped with the channel.
         std::thread::sleep(STALLED_STREAM_TIMEOUT - Duration::from_millis(300));
-        worker.cmd_tx.send(Cmd::Start).expect("send Start");
+        let _ready = worker.start();
         assert!(
             !worker.exits_within(Duration::from_millis(800)),
             "a Start queued during the release tick must start a recording, not be lost"
         );
         let _ = worker.stop();
+        worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn ready_fires_on_the_first_captured_sample_not_on_start() {
+        let mut worker = WorkerUnderTest::spawn();
+        let ready = worker.start();
+        assert!(
+            ready.recv_timeout(Duration::from_millis(200)).is_err(),
+            "no sample yet: the mic is not live, nothing may say it is"
+        );
+        worker.feed(&[0.3; 160]);
+        ready
+            .recv_timeout(SLACK)
+            .expect("the first captured sample must fire the ready signal");
+        let _ = worker.stop();
+        worker.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn ready_disconnects_when_stopped_before_the_mic_delivered() {
+        let worker = WorkerUnderTest::spawn();
+        let ready = worker.start();
+        // Cold stream that never delivers: Stop waits its grace, then answers.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        worker.cmd_tx.send(Cmd::Stop(reply_tx)).expect("send Stop");
+        assert_eq!(
+            ready.recv_timeout(STARTUP_STREAM_TIMEOUT + SLACK),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "a start waiting on readiness must learn the session ended"
+        );
+        assert!(reply_rx
+            .recv_timeout(SLACK)
+            .expect("Stop answers")
+            .is_empty());
+        // The never-delivering worker may already have released the device.
+        let _ = worker.cmd_tx.send(Cmd::Shutdown);
+        worker.handle.join().expect("worker panicked");
+    }
+
+    /// The reported defect: a cold stream (ALSA/Bluetooth, 2 s+ to deliver) used to
+    /// get 500 ms after Stop, and the whole dictation came back empty.
+    #[test]
+    fn stop_on_a_cold_stream_waits_past_the_old_500ms_grace() {
+        let mut worker = WorkerUnderTest::spawn();
+        let _ready = worker.start();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        worker.cmd_tx.send(Cmd::Stop(reply_tx)).expect("send Stop");
+        std::thread::sleep(Duration::from_millis(1_500));
+        worker.feed(&[0.25; 320]);
+        let captured = reply_rx.recv_timeout(SLACK).expect("Stop must answer");
+        assert_eq!(captured.len(), 320, "the late first chunk is the dictation");
+        worker.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn stop_grace_is_short_only_on_a_warm_stream() {
+        assert_eq!(stop_grace(true), Duration::from_millis(500));
+        assert_eq!(stop_grace(false), STARTUP_STREAM_TIMEOUT);
+        assert!(STOP_REPLY_TIMEOUT > STARTUP_STREAM_TIMEOUT);
+    }
+
+    #[test]
+    fn suppressed_audio_stays_out_of_the_dictation() {
+        let suppress = Arc::new(AtomicBool::new(false));
+        let mut worker = WorkerUnderTest::spawn_with(Arc::clone(&suppress), None);
+        let ready = worker.start();
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        worker.feed(&[0.1; 160]);
+        ready.recv_timeout(SLACK).expect("ready");
+        worker.wait_drained();
+        suppress.store(true, Ordering::SeqCst);
+        worker.feed(&[0.9; 320]); // the beep
+        worker.wait_drained();
+        suppress.store(false, Ordering::SeqCst);
+        worker.feed(&[0.2; 160]); // the tail: Stop itself must collect it
+        let samples = worker.stop();
+        assert!(
+            !samples.contains(&0.9),
+            "the beep must not reach the transcription"
+        );
+        assert_eq!(samples.len(), 320, "speech around the beep is kept");
+        worker.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        worker.handle.join().expect("worker panicked");
+    }
+
+    /// The auto-close is decided by the worker between commands, so a Start that
+    /// arrives before the delay keeps the stream (no outside thread racing it).
+    #[test]
+    fn idle_close_releases_after_the_delay_and_a_new_start_cancels_it() {
+        let idle = Duration::from_millis(400);
+        let mut worker = WorkerUnderTest::spawn_with(Arc::new(AtomicBool::new(false)), Some(idle));
+        let _r = worker.start();
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        worker.feed_silence();
+        let _ = worker.stop();
+        std::thread::sleep(idle / 2);
+        let _r = worker.start(); // cancels the pending close
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        worker.feed_silence();
+        assert!(
+            !worker.exits_within(idle * 2),
+            "a recording worker must not be auto-closed"
+        );
+        let _ = worker.stop();
+        assert!(
+            worker.exits_within(idle + SLACK),
+            "idle after the dictation: the device is released"
+        );
         worker.handle.join().expect("worker panicked");
     }
 }

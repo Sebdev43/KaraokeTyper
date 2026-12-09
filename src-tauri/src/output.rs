@@ -959,12 +959,14 @@ impl TextOutput {
     #[cfg(target_os = "linux")]
     fn send_paste_shortcut(&self) -> Result<(), String> {
         if Self::is_wayland() {
-            // Wayland: try wtype first
-            if Self::try_wtype_shortcut(&self.paste_method)? {
-                return Ok(());
+            // Wayland: wtype → uinput → ydotool. A tool that is present but fails
+            // (wtype unable to start, ydotool without ydotoold) hands over to the
+            // next one instead of aborting the paste.
+            match Self::try_wtype_shortcut(&self.paste_method) {
+                Ok(true) => return Ok(()),
+                Ok(false) => crate::dev_log!("[OUTPUT] wtype not usable, trying uinput..."),
+                Err(e) => crate::dev_log!("[OUTPUT] wtype failed: {}, trying uinput...", e),
             }
-            // Fallback to uinput
-            crate::dev_log!("[OUTPUT] wtype not usable, trying uinput...");
             match Self::try_uinput_shortcut(&self.paste_method) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -1441,7 +1443,13 @@ impl TextOutput {
         subcommand: &str,
         rest: &[&str],
     ) -> Result<std::process::Output, String> {
-        let output = std::process::Command::new("xdotool")
+        let mut command = std::process::Command::new("xdotool");
+        // xdotool decodes its text argument with the process locale: under a non-UTF-8
+        // one (LANG unset, `C`), typing stops at the first accented character.
+        if !Self::locale_is_utf8(|name| std::env::var(name).ok()) {
+            command.env("LC_ALL", "C.UTF-8");
+        }
+        let output = command
             .arg(subcommand)
             .arg("--clearmodifiers")
             .args(rest)
@@ -1462,6 +1470,19 @@ impl TextOutput {
         Ok(output)
     }
 
+    /// Whether the effective `LC_CTYPE` (`LC_ALL`, then `LC_CTYPE`, then `LANG`, the
+    /// first one set and non-empty) names a UTF-8 charset.
+    #[cfg(target_os = "linux")]
+    fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
+        ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .find_map(|name| var(name).filter(|v| !v.is_empty()))
+            .is_some_and(|v| {
+                let v = v.to_ascii_lowercase();
+                v.contains("utf-8") || v.contains("utf8")
+            })
+    }
+
     /// Map a direct typing tool's exit status to this module's `Result` convention.
     #[cfg(target_os = "linux")]
     fn direct_tool_result(tool: &str, output: &std::process::Output) -> Result<(), String> {
@@ -1469,8 +1490,12 @@ impl TextOutput {
             crate::dev_log!("[OUTPUT] ✅ {} typed text successfully", tool);
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("{} failed: {}", tool, stderr))
+            Err(tool_error(
+                tool,
+                &output.status,
+                &output.stdout,
+                &output.stderr,
+            ))
         }
     }
 
@@ -1582,7 +1607,9 @@ impl TextOutput {
                     .key(Key::Shift, enigo::Direction::Press)
                     .map_err(|e| format!("enigo Shift press: {}", e))?;
                 enigo
-                    .key(Key::Other(0x6C), enigo::Direction::Click) // Insert key
+                    // `Key::Other` is a keysym on Linux and 0x6C is XK_l: that sent
+                    // Shift+L and typed "L". `Key::Insert` maps to XK_Insert.
+                    .key(Key::Insert, enigo::Direction::Click)
                     .map_err(|e| format!("enigo Insert click: {}", e))?;
                 thread::sleep(Duration::from_millis(50));
                 enigo
@@ -1616,6 +1643,9 @@ impl TextOutput {
                 crate::dev_log!("[OUTPUT] Using uinput for Ctrl+Shift+V...");
                 device.ctrl_shift_v()
             }
+            // The virtual device has no Insert key: sending Ctrl+V instead types a
+            // literal ^V in a terminal. Hand over to the next tool (ydotool).
+            PasteMethod::ShiftInsert => Err("uinput cannot send Shift+Insert".to_string()),
             _ => {
                 crate::dev_log!("[OUTPUT] Using uinput for Ctrl+V...");
                 device.ctrl_v()
@@ -1709,8 +1739,12 @@ impl TextOutput {
             crate::dev_log!("[OUTPUT] ✅ ydotool paste sent successfully");
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("ydotool failed: {}", stderr))
+            Err(tool_error(
+                "ydotool",
+                &output.status,
+                &output.stdout,
+                &output.stderr,
+            ))
         }
     }
 
@@ -1771,9 +1805,41 @@ impl TextOutput {
     }
 }
 
+/// A failed input tool's message. ydotool prints its errors (a missing ydotoold,
+/// for one) on stdout rather than stderr, so both are kept — the log otherwise
+/// read an empty "ydotool failed:".
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tool_error(
+    tool: &str,
+    status: &std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stdout = String::from_utf8_lossy(stdout);
+    let message = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{tool} failed ({status}): {message}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_error_printed_on_stdout_is_kept() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let msg = tool_error("ydotool", &status, b"failed to connect socket\n", b"");
+        assert!(msg.contains("failed to connect socket"), "{msg}");
+        assert!(msg.starts_with("ydotool failed ("), "{msg}");
+        let both = tool_error("wtype", &status, b"out", b"err");
+        assert!(both.ends_with("err out"), "{both}");
+    }
 
     #[test]
     fn test_paste_method_default_linux() {
@@ -2074,6 +2140,35 @@ mod tests {
                 args,
                 ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
             );
+        }
+
+        #[test]
+        fn test_locale_is_utf8_follows_posix_precedence() {
+            let env = |pairs: &'static [(&'static str, &'static str)]| {
+                move |name: &str| {
+                    pairs
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| v.to_string())
+                }
+            };
+            assert!(!TextOutput::locale_is_utf8(env(&[])));
+            assert!(!TextOutput::locale_is_utf8(env(&[("LANG", "C")])));
+            assert!(TextOutput::locale_is_utf8(env(&[("LANG", "fr_FR.UTF-8")])));
+            assert!(TextOutput::locale_is_utf8(env(&[("LANG", "en_US.utf8")])));
+            // LC_ALL wins over LANG, and an empty value is skipped.
+            assert!(!TextOutput::locale_is_utf8(env(&[
+                ("LC_ALL", "C"),
+                ("LANG", "fr_FR.UTF-8")
+            ])));
+            assert!(TextOutput::locale_is_utf8(env(&[
+                ("LC_ALL", ""),
+                ("LANG", "fr_FR.UTF-8")
+            ])));
+            assert!(TextOutput::locale_is_utf8(env(&[
+                ("LC_CTYPE", "C.UTF-8"),
+                ("LANG", "C")
+            ])));
         }
 
         #[test]

@@ -38,6 +38,7 @@ export const fr = {
     sounds: "Sons",
     unload: "Déchargement",
     ollama: "Ollama",
+    history: "Historique",
     about: "À propos",
   },
   save: {
@@ -89,10 +90,11 @@ export const fr = {
     backend: "Moteur STT (auto-hébergé)",
     backendWhisper: "Whisper · généraliste, 99 langues",
     backendParakeet: "Parakeet V3 · FR + 24 langues UE, très précis (recommandé)",
+    backendCanary: "Canary · FR/EN/DE/ES (180M Flash) ou 25 langues UE (1B v2), langue à choisir",
     backendSenseVoice: "SenseVoice · multilingue (FR/EN/ES/DE), bientôt",
     backendMoonshine: "Moonshine · ultra-léger (EN), bientôt",
     backendHelp:
-      "100 % local. Parakeet V3 auto-détecte la langue dans son set de 25. Whisper accepte une langue explicite.",
+      "100 % local. Parakeet V3 auto-détecte la langue dans son set de 25. Whisper et Canary acceptent une langue explicite ; en « auto », Canary prend la langue de l'interface.",
     activeModel: "Modèle actif",
     comingSoonSuffix: " (bientôt)",
     notInstalledSuffix: " (Non installé)",
@@ -109,9 +111,17 @@ export const fr = {
     hybridParakeetMissing:
       "Parakeet V3 n'est pas installé : toutes les dictées passent par Whisper jusqu'à son téléchargement dans \"Modèles\" ci-dessous.",
     hybridThreshold: (seconds: number) => `Bascule vers Whisper au-delà de ${seconds} s`,
+    hybridLanguageCapped: (configured: number, capped: number) =>
+      `Vous avez choisi une langue, et Parakeet ne sait pas en tenir compte : il détecte seul, ` +
+      `et sur une dictée longue il mélange deux langues dans la même phrase. La bascule vers ` +
+      `Whisper se fait donc à ${capped} s au lieu de ${configured} s — Whisper, lui, reçoit la ` +
+      `langue et s'y tient. Choisissez « Détection automatique » pour utiliser vos ${configured} s.`,
+    languageAuto: "Détection automatique",
     spokenLanguage: "Langue dictée",
     spokenLanguageHelp:
-      "La langue que le moteur transcrit. Elle n'a aucun effet sur la langue de cette fenêtre.",
+      "La langue que Whisper transcrit. Elle n'a aucun effet sur la langue de cette fenêtre. " +
+      "Parakeet détecte seul et ne peut pas en tenir compte : nommer une langue réserve donc " +
+      "les dictées longues à Whisper.",
   },
   performance: {
     title: "Performance",
@@ -266,11 +276,52 @@ export const fr = {
     record: "Enregistrer",
     lastTranscription: "Dernière transcription :",
   },
+  history: {
+    title: "Historique des dictées",
+    keep: "Garder les dernières dictées",
+    keepHelp:
+      "Les 50 derniers textes restent sur cette machine, pour récupérer une dictée dont la saisie a échoué. Désactiver efface l'historique.",
+    empty: "Aucune dictée enregistrée pour l'instant.",
+    copy: "Copier dans le presse-papiers",
+    delete: "Supprimer cette dictée",
+    clearAll: "Tout effacer",
+    clearConfirm: "Effacer tout l'historique des dictées ? Cette action est définitive.",
+    disableConfirm: "Désactiver l'historique efface les dictées déjà gardées. Continuer ?",
+    copied: "Copié dans le presse-papiers.",
+    deleted: "Dictée supprimée.",
+    cleared: "Historique effacé.",
+    enabledNow: "Historique activé.",
+    disabledNow: "Historique désactivé et effacé.",
+    failed: (reason: string) => `Erreur : ${reason}`,
+  },
+  footer: {
+    engine: (engine: string, model: string, device: string) => `${engine} (${model}) sur ${device}`,
+    gpu: "GPU",
+    cpu: "CPU",
+    latency: (ms: number) => `dernière dictée tapée ${ms} ms après le relâchement`,
+    noLatency: "aucune dictée mesurée depuis le démarrage",
+  },
   overlay: {
     ready: "Prêt",
-    listening: "Écoute...",
-    processing: "Traitement",
-    ai: "IA...",
+    starting: "Démarrage du micro…",
+    listening: "Écoute…",
+    done: "Texte tapé",
+    cancelled: "Dictée annulée",
+    cancel: "Annuler la dictée (Échap)",
+    processing: "Transcription…",
+    transcribingWith: (engine: string) => `Transcription · ${engine}`,
+    errors: {
+      no_audio: "Aucun son enregistré — vérifiez le micro choisi",
+      mic_failed: "Le micro n'a pas démarré — vérifiez Paramètres → Audio",
+      model_missing: "Modèle absent — téléchargez-le dans Paramètres → Modèles",
+      timeout: "Transcription trop longue, abandonnée — réessayez",
+      transcription_failed: "La transcription a échoué — réessayez",
+      typing_failed: "Texte non tapé — récupérez-le dans Paramètres → Historique",
+    },
+    noSound: "Aucun son — vérifiez le micro",
+    listeningBackup: "Écoute · micro de secours",
+    backupMic: (wanted: string, using: string) =>
+      `Micro choisi absent (${wanted}) : dictée sur ${using}`,
   },
 };
 

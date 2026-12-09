@@ -830,6 +830,21 @@ async fn stop_and_transcribe(
         }
     }
 
+    // Checked before the emptiness test: the VAD drops digital silence, so a muted
+    // microphone would otherwise read as a generic "no audio".
+    let peak = state
+        .audio_capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_peak();
+    if audio::is_digital_silence(peak) {
+        dev_log!("[AUDIO] The microphone sent only digital silence — nothing to transcribe");
+        app_handle
+            .emit("mic-silent", audio::MicSilentEvent { duration_secs })
+            .ok();
+        return Err("No audio captured: the microphone sent only silence".to_string());
+    }
+
     if audio_data.is_empty() {
         return Err("No audio captured".to_string());
     }

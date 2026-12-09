@@ -121,6 +121,47 @@ struct WorkerOptions {
     idle_close: Option<Duration>,
     /// Display level (0..=1, `f32` bits) of the last chunk recorded; 0 when idle.
     level: Arc<AtomicU32>,
+    /// Peak amplitude (`f32` bits) the device delivered this dictation, before the
+    /// VAD; [`NO_PEAK`] until it delivers anything. See [`is_digital_silence`].
+    peak: Arc<AtomicU32>,
+}
+
+/// `peak` before the device has delivered a single sample this dictation.
+const NO_PEAK: u32 = 0xBF80_0000; // -1.0_f32
+
+/// Below one step of 16-bit PCM: no real microphone, however quiet the room,
+/// stays under it for a whole dictation. Only a muted input or a source that
+/// sends zeros (wrong default device, privacy switch) does.
+const DIGITAL_SILENCE_PEAK: f32 = 1.0 / 32_768.0;
+
+/// Whether a dictation's input was digital silence: samples arrived, and none rose
+/// above one 16-bit step. `None` (nothing arrived) is a different failure — the
+/// stream never delivered — and is not reported as a silent microphone.
+#[must_use]
+pub fn is_digital_silence(peak: Option<f32>) -> bool {
+    peak.is_some_and(|p| p < DIGITAL_SILENCE_PEAK)
+}
+
+/// Payload of the `mic-silent` event, emitted when a dictation's input was
+/// digital silence (see [`is_digital_silence`]). The dictation then ends with the
+/// usual "no audio" error; this event says why.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct MicSilentEvent {
+    /// Length of the silent capture, in seconds.
+    pub duration_secs: f32,
+}
+
+/// Raise `peak` to the loudest sample of `samples`.
+fn note_peak(peak: &AtomicU32, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let loudest = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+    // Only the worker writes it, so a plain load/store pair cannot lose an update.
+    // NO_PEAK reads as -1.0, below any real peak.
+    if loudest > f32::from_bits(peak.load(Ordering::Relaxed)) {
+        peak.store(loudest.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Root mean square of `samples`; 0 for an empty slice.
@@ -217,6 +258,8 @@ pub struct AudioCapture {
     suppress: Arc<AtomicBool>,
     /// Meter level published by the worker while recording (see `level`).
     level: Arc<AtomicU32>,
+    /// Peak of the dictation in progress or just ended (see `session_peak`).
+    peak: Arc<AtomicU32>,
 }
 
 impl AudioCapture {
@@ -232,7 +275,16 @@ impl AudioCapture {
             opened_device: Mutex::new(None),
             suppress: Arc::new(AtomicBool::new(false)),
             level: Arc::new(AtomicU32::new(0)),
+            peak: Arc::new(AtomicU32::new(NO_PEAK)),
         }
+    }
+
+    /// Loudest sample the device delivered during the last dictation, before the
+    /// VAD; `None` when it delivered nothing. Read after `stop_recording`.
+    #[must_use]
+    pub fn session_peak(&self) -> Option<f32> {
+        let bits = self.peak.load(Ordering::Relaxed);
+        (bits != NO_PEAK).then(|| f32::from_bits(bits))
     }
 
     /// The live input level (0..=1) of the dictation in progress; 0 when idle.
@@ -350,6 +402,7 @@ impl AudioCapture {
             suppress: Arc::clone(&self.suppress),
             idle_close: is_bt.then_some(BT_IDLE_CLOSE),
             level: Arc::clone(&self.level),
+            peak: Arc::clone(&self.peak),
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -654,6 +707,7 @@ fn run_worker(
                     );
                     first_callback_logged = true;
                 }
+                note_peak(&options.peak, samples);
                 if !samples.is_empty() {
                     let level = display_level(rms(samples));
                     options.level.store(level.to_bits(), Ordering::Relaxed);
@@ -688,6 +742,7 @@ fn run_worker(
                     frame_accumulator.clear();
                     recording = true;
                     captured_this_session = false;
+                    options.peak.store(NO_PEAK, Ordering::Relaxed);
                     first_callback_logged = false;
 
                     // Deliberately NOT resetting the resampler here, unlike Handy, whose
@@ -757,6 +812,7 @@ fn run_worker(
                             // needs a full FFT block before it emits anything, and the
                             // first pass after a reset always emits zero. Breaking on
                             // "audio arrived" would end this wait having captured nothing.
+                            note_peak(&options.peak, &converted);
                             if !converted.is_empty() {
                                 ever_received = true;
                                 last_audio = Instant::now();
@@ -1055,6 +1111,7 @@ mod tests {
         cmd_tx: mpsc::Sender<Cmd>,
         handle: std::thread::JoinHandle<()>,
         level: Arc<AtomicU32>,
+        peak: Arc<AtomicU32>,
     }
 
     impl WorkerUnderTest {
@@ -1071,8 +1128,10 @@ mod tests {
                 suppress,
                 idle_close,
                 level: Arc::new(AtomicU32::new(0)),
+                peak: Arc::new(AtomicU32::new(NO_PEAK)),
             };
             let level = Arc::clone(&options.level);
+            let peak = Arc::clone(&options.peak);
             let handle = std::thread::spawn(move || {
                 run_worker(vad, consumer, overrun, cmd_rx, 16_000, 16_000, &options);
             });
@@ -1081,6 +1140,7 @@ mod tests {
                 cmd_tx,
                 handle,
                 level,
+                peak,
             }
         }
 
@@ -1363,6 +1423,49 @@ mod tests {
         assert_eq!(f32::from_bits(level.load(Ordering::Relaxed)), 0.0);
         w.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
         w.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn digital_silence_needs_samples_and_no_sound() {
+        assert!(
+            !is_digital_silence(None),
+            "nothing delivered is not a silent mic"
+        );
+        assert!(is_digital_silence(Some(0.0)));
+        assert!(
+            !is_digital_silence(Some(0.001)),
+            "a quiet room is not digital silence"
+        );
+    }
+
+    fn peak_after(feed: &[f32]) -> Option<f32> {
+        let mut w = WorkerUnderTest::spawn();
+        let peak = Arc::clone(&w.peak);
+        let _ready = w.start();
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        w.feed(feed);
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        let _ = w.stop();
+        w.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        w.handle.join().expect("worker panicked");
+        let bits = peak.load(Ordering::Relaxed);
+        (bits != NO_PEAK).then(|| f32::from_bits(bits))
+    }
+
+    #[test]
+    fn worker_records_the_session_peak_before_the_vad() {
+        let zeros = peak_after(&[0.0; 1600]);
+        assert!(
+            is_digital_silence(zeros),
+            "a muted mic reads as silence: {zeros:?}"
+        );
+        let mut speech = vec![0.0; 1600];
+        speech[800] = -0.25;
+        let loud = peak_after(&speech).expect("samples arrived");
+        assert!(
+            (loud - 0.25).abs() < 1e-3,
+            "peak is the loudest |sample|, got {loud}"
+        );
     }
 
     #[test]

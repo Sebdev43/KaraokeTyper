@@ -48,11 +48,24 @@ pub(crate) fn cancel_key(app_handle: &AppHandle, machine: &SharedMachine, effect
     let _ = machine.cancel_into(effects, &state.cancel_requested);
 }
 
+/// The listener's machine and effect queue, for the overlay's cancel button. The
+/// latest listener to start wins: there is one live listener at a time.
+static ACTIVE: std::sync::Mutex<Option<(SharedMachine, EffectQueue)>> = std::sync::Mutex::new(None);
+
+/// The overlay's cancel button: the same as Escape on the active listener.
+pub(crate) fn cancel_active(app_handle: &AppHandle) {
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((machine, effects)) = active {
+        cancel_key(app_handle, &machine, &effects);
+    }
+}
+
 /// Run the machine's effects one after the other, each shielded from panics so the
 /// shortcut cannot die with one session. Returns the queue to feed effects into.
 pub(crate) fn spawn_effect_executor(app_handle: AppHandle, machine: SharedMachine) -> EffectQueue {
     let (tx, mut rx) = mpsc::unbounded_channel::<Effect>();
     let requeue = tx.clone();
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((machine.clone(), tx.clone()));
     tauri::async_runtime::spawn(async move {
         while let Some(effect) = rx.recv().await {
             let ran = AssertUnwindSafe(run_effect(&app_handle, &machine, effect))
@@ -115,7 +128,7 @@ async fn discard_recording(app_handle: &AppHandle) {
     }
     crate::dev_log!("[SHORTCUT] Dictation cancelled — audio discarded");
     crate::emit_idle(app_handle, "Dictation cancelled");
-    crate::hide_overlay_animated(app_handle);
+    crate::flash_overlay_outcome(app_handle, "cancelled");
 }
 
 /// Add a finished dictation to the local history and tell Settings about it.
@@ -148,8 +161,9 @@ async fn begin_recording(app_handle: &AppHandle, machine: &SharedMachine) {
     state.cancel_requested.store(false, Ordering::SeqCst);
     crate::dev_log!("[TIMING] ========== RECORDING SESSION START ==========");
 
-    // Show overlay centered on cursor's monitor
-    crate::show_overlay_with_state(app_handle, "recording");
+    // Shown on the press itself, as "starting": "listening" follows once the mic
+    // delivers (`overlay_mic_live`), which can take a second on a cold stream.
+    crate::show_overlay_with_state(app_handle, "starting");
     crate::dev_log!("[TIMING] T+{}ms: overlay shown", t0.elapsed().as_millis());
 
     match crate::do_start_recording(app_handle.clone(), &state).await {
@@ -215,7 +229,7 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
     if abort_requested(app_handle) {
         crate::dev_log!("[SHORTCUT] Dictation cancelled during processing — not typed");
         crate::emit_idle(app_handle, "Dictation cancelled");
-        crate::hide_overlay_animated(app_handle);
+        crate::flash_overlay_outcome(app_handle, "cancelled");
         return;
     }
 
@@ -238,7 +252,7 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
     if abort_requested(app_handle) {
         crate::dev_log!("[SHORTCUT] Dictation cancelled before the paste — not typed");
         crate::emit_idle(app_handle, "Dictation cancelled");
-        crate::hide_overlay_animated(app_handle);
+        crate::flash_overlay_outcome(app_handle, "cancelled");
         return;
     }
 
@@ -253,11 +267,11 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
         crate::do_type_text(transcription, app_handle, settings),
     )
     .await;
-    if !hide_before_paste && pasted.is_ok() {
-        crate::hide_overlay_animated(app_handle);
-    }
     match pasted {
         Ok(()) => {
+            // Shown after the paste on every platform: the text is already in place,
+            // and the window never takes the focus.
+            crate::flash_overlay_outcome(app_handle, "done");
             let latency = u32::try_from(released_at.elapsed().as_millis()).unwrap_or(u32::MAX);
             state
                 .last_latency_ms

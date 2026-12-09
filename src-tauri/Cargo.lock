@@ -2880,6 +2880,7 @@ dependencies = [
  "evdev",
  "flate2",
  "futures",
+ "gtk",
  "hex",
  "hound",
  "libc",

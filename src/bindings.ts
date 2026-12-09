@@ -61,6 +61,13 @@ async hideOverlay() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Stop the dictation in progress from the overlay's cancel button, exactly as
+ * Escape does.
+ */
+async cancelDictation() : Promise<void> {
+    await TAURI_INVOKE("cancel_dictation");
+},
 async getAudioDevices() : Promise<Result<AudioDevice[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_audio_devices") };

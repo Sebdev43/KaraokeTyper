@@ -610,6 +610,7 @@ pub(crate) async fn do_start_recording(
         return Err("Microphone did not deliver audio in time".to_string());
     }
     dev_log!("[TIMING] T+{}ms: microphone live", t0.elapsed().as_millis());
+    overlay_mic_live(&app_handle);
     spawn_mic_level_feed(&app_handle, Arc::clone(&state.audio_capture));
 
     let (activation, feedback) = {
@@ -1041,9 +1042,50 @@ async fn show_settings(app: AppHandle) -> Result<(), String> {
 
 const OVERLAY_WIDTH: f64 = 300.0;
 const OVERLAY_HEIGHT: f64 = 80.0;
+/// Gap between the top edge of the monitor and the overlay window.
+const OVERLAY_TOP_MARGIN: f64 = 20.0;
 
-/// Create the overlay window programmatically (like Handy).
-/// This gives full control over window properties that tauri.conf.json doesn't expose.
+/// Length of the overlay's fade-out. The same animation is described in two other
+/// places that must agree: `FADE_OUT_MS` in src/components/RecordingOverlay.tsx and
+/// the `.overlay-pill` transition in src/styles/overlay.css.
+const OVERLAY_FADE_OUT_MS: u64 = 180;
+
+/// How long a closing state ("done", "cancelled") stays before the overlay fades out.
+const OVERLAY_FLASH_MS: u64 = 700;
+
+/// How long a dictation error stays on screen before the overlay fades out.
+const OVERLAY_ERROR_MS: u64 = 4_000;
+
+/// Whether the overlay window is built resizable. On X11 it must be: tao turns
+/// resizing off on the first map, and GTK then sizes a non-resizable window to its
+/// content's natural size (WebKitWebView reports 200 px), so the window outgrows the
+/// box its position was computed for (Handy c530a49c). It has no decorations, so the
+/// user gains no handle to resize it.
+fn overlay_resizable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("XDG_SESSION_TYPE").map_or(true, |s| s != "wayland")
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Top-centre of `monitor`, in logical pixels, where the overlay window goes.
+fn overlay_position(monitor: &tauri::Monitor) -> tauri::LogicalPosition<f64> {
+    let scale = monitor.scale_factor();
+    let pos = monitor.position();
+    let width = f64::from(monitor.size().width) / scale;
+    tauri::LogicalPosition {
+        x: f64::from(pos.x) / scale + (width - OVERLAY_WIDTH) / 2.0,
+        y: f64::from(pos.y) / scale + OVERLAY_TOP_MARGIN,
+    }
+}
+
+/// Create the overlay window once, hidden, at startup (like Handy): showing it on a
+/// key press then costs a map, never a webview load.
 fn create_overlay_window(app_handle: &AppHandle) {
     use tauri::WebviewWindowBuilder;
 
@@ -1057,7 +1099,7 @@ fn create_overlay_window(app_handle: &AppHandle) {
 
     let mut builder = WebviewWindowBuilder::new(app_handle, "overlay", url)
         .title("Recording")
-        .resizable(false)
+        .resizable(overlay_resizable())
         .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
         .shadow(false)
         .maximizable(false)
@@ -1069,8 +1111,8 @@ fn create_overlay_window(app_handle: &AppHandle) {
         // `focused(false)` is only the initial state: every `show()` can hand the
         // window the focus again, and a compositor that does (GNOME Wayland) takes
         // it away from whatever the user was dictating into — the paste then lands
-        // in the wrong place. `focusable(false)` makes it permanent. The overlay
-        // has no interactive content, so it never needs the focus.
+        // in the wrong place. `focusable(false)` makes it permanent. The cancel
+        // button still receives its click: a click does not need the focus.
         .focusable(false)
         .focused(false)
         .visible(false);
@@ -1080,22 +1122,20 @@ fn create_overlay_window(app_handle: &AppHandle) {
         builder = builder.transparent(true);
     }
 
-    // Position centered on primary monitor
     if let Ok(Some(monitor)) = app_handle.primary_monitor() {
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let pos = monitor.position();
-        let monitor_w = size.width as f64 / scale;
-        let monitor_x = pos.x as f64 / scale;
-        let monitor_y = pos.y as f64 / scale;
-
-        let x = monitor_x + (monitor_w - OVERLAY_WIDTH) / 2.0;
-        let y = monitor_y + 20.0;
-        builder = builder.position(x, y);
+        let at = overlay_position(&monitor);
+        builder = builder.position(at.x, at.y);
     }
 
     match builder.build() {
         Ok(_window) => {
+            // X11: without this the window manager activates the overlay when it
+            // maps, and steals the focus from the target window (Handy d2ee8717).
+            #[cfg(target_os = "linux")]
+            if let Ok(gtk_window) = _window.gtk_window() {
+                use gtk::prelude::GtkWindowExt;
+                gtk_window.set_focus_on_map(false);
+            }
             dev_log!(
                 "[OVERLAY] Window created successfully (hidden, {}x{})",
                 OVERLAY_WIDTH,
@@ -1108,95 +1148,57 @@ fn create_overlay_window(app_handle: &AppHandle) {
     }
 }
 
-/// Position the overlay on the monitor where the cursor is, then show it.
-/// Called from evdev_listener, keyboard_listener, and show_overlay command.
 /// Bumped by every `show_overlay_with_state`; a delayed hide only applies if nothing
 /// showed the overlay again since it was scheduled.
 static OVERLAY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The monitor under the mouse pointer, asked of the windowing system in-process.
+/// Wayland exposes no global pointer position: the primary monitor then.
+fn cursor_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    app.cursor_position()
+        .ok()
+        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+}
+
+/// Put the overlay in `state` and make sure it is on screen.
+///
+/// On the key press path: nothing here may spawn a process or wait on I/O. The
+/// state goes out before the map, so the first frame shown already carries it.
 pub(crate) fn show_overlay_with_state(app: &AppHandle, state: &str) {
     OVERLAY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Some(window) = app.get_webview_window("overlay") {
-        // Reposition overlay centered on the monitor with the cursor
-        if let Ok(monitors) = app.available_monitors() {
-            // Try to find cursor position via xdotool (X11) or fallback
-            let cursor_pos = get_cursor_position();
-
-            if let Some((cx, cy)) = cursor_pos {
-                for monitor in &monitors {
-                    let pos = monitor.position();
-                    let size = monitor.size();
-                    let scale = monitor.scale_factor();
-
-                    // Check if cursor is within this monitor
-                    if cx >= pos.x
-                        && cx < pos.x + size.width as i32
-                        && cy >= pos.y
-                        && cy < pos.y + size.height as i32
-                    {
-                        // Center overlay horizontally, place near top
-                        let overlay_w = OVERLAY_WIDTH;
-                        let monitor_w = size.width as f64 / scale;
-                        let monitor_x = pos.x as f64 / scale;
-                        let monitor_y = pos.y as f64 / scale;
-
-                        let x = monitor_x + (monitor_w - overlay_w) / 2.0;
-                        let y = monitor_y + 20.0; // 20px from top of monitor
-
-                        let _ =
-                            window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-                                x,
-                                y,
-                            }));
-                        dev_log!(
-                            "[OVERLAY] Positioned at ({}, {}) on monitor at ({}, {})",
-                            x,
-                            y,
-                            pos.x,
-                            pos.y
-                        );
-                        break;
-                    }
-                }
-            } else if let Some(primary) = monitors.first() {
-                // Fallback: center on primary monitor
-                let size = primary.size();
-                let scale = primary.scale_factor();
-                let pos = primary.position();
-                let overlay_w = OVERLAY_WIDTH;
-                let monitor_w = size.width as f64 / scale;
-                let monitor_x = pos.x as f64 / scale;
-                let monitor_y = pos.y as f64 / scale;
-
-                let x = monitor_x + (monitor_w - overlay_w) / 2.0;
-                let y = monitor_y + 20.0;
-
-                let _ =
-                    window.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-                dev_log!("[OVERLAY] Positioned on primary monitor at ({}, {})", x, y);
-            }
+    let Some(window) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let _ = window.emit("show-overlay", state);
+    // Placed only when it appears: an overlay already up never jumps mid-session.
+    if !window.is_visible().unwrap_or(false) {
+        if let Some(monitor) = cursor_monitor(app) {
+            let _ = window.set_position(overlay_position(&monitor));
         }
-
-        // Show window first (content is opacity:0 by default), then emit state
-        // React receives event → adds fade-in class → opacity transitions to 1
         let _ = window.show();
-        let _ = window.emit("show-overlay", state);
     }
 }
 
-/// Hide overlay: emit hide-overlay (triggers CSS fade-out), then hide window after 300ms
+/// The microphone delivers: the overlay goes from "starting" to "listening".
+pub(crate) fn overlay_mic_live(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit("overlay-mic-live", ());
+    }
+}
+
+/// Hide overlay: emit hide-overlay (triggers the CSS fade-out), then hide the
+/// window once the fade-out is over.
 pub(crate) fn hide_overlay_animated(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
         // Captured before the emit: a show racing in after this point must win.
         let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-        // Emit event → React removes fade-in class → opacity transitions to 0
         let _ = window.emit("hide-overlay", ());
-        // Hide window after fade-out animation completes (300ms) — unless a new
-        // session showed the overlay again meanwhile (a press remembered during the
-        // pipeline starts recording right as the previous one fades out).
+        // Unless a new session showed the overlay again meanwhile (a press
+        // remembered during the pipeline starts recording as this one fades out).
         let window_clone = window.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(OVERLAY_FADE_OUT_MS)).await;
             if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
                 let _ = window_clone.hide();
             }
@@ -1204,26 +1206,33 @@ pub(crate) fn hide_overlay_animated(app: &AppHandle) {
     }
 }
 
-/// How long a dictation error stays on screen before the overlay fades out.
-const OVERLAY_ERROR_MS: u64 = 4_000;
+/// Show `state` for `millis`, then fade the overlay out — unless a new session took
+/// the overlay over meanwhile.
+pub(crate) fn flash_overlay(app: &AppHandle, state: &str, millis: u64) {
+    show_overlay_with_state(app, state);
+    let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            hide_overlay_animated(&app);
+        }
+    });
+}
 
-/// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS` unless a
-/// new session took the overlay over meanwhile.
+/// A dictation reached its end: "done" (typed) or "cancelled", briefly.
+pub(crate) fn flash_overlay_outcome(app: &AppHandle, state: &str) {
+    flash_overlay(app, state, OVERLAY_FLASH_MS);
+}
+
+/// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS`.
 pub(crate) fn show_overlay_error(app: &AppHandle, error: session_feedback::OverlayError) {
     dev_log!("[OVERLAY] Error shown: {:?}", error);
     if let Some(window) = app.get_webview_window("overlay") {
         // Before the state change, so the error state never renders without its text.
         let _ = window.emit("overlay-error", error);
     }
-    show_overlay_with_state(app, "error");
-    let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(OVERLAY_ERROR_MS)).await;
-        if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
-            hide_overlay_animated(&app);
-        }
-    });
+    flash_overlay(app, "error", OVERLAY_ERROR_MS);
 }
 
 /// Hide the overlay at once, without the fade-out. The event still has to be emitted:
@@ -1236,75 +1245,12 @@ pub(crate) fn hide_overlay_now(app: &AppHandle) {
     }
 }
 
-/// Get cursor position (cross-platform)
-fn get_cursor_position() -> Option<(i32, i32)> {
-    #[cfg(target_os = "linux")]
-    {
-        // Try xdotool first
-        if let Ok(output) = std::process::Command::new("xdotool")
-            .args(["getmouselocation", "--shell"])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut x = None;
-                let mut y = None;
-                for line in stdout.lines() {
-                    if let Some(val) = line.strip_prefix("X=") {
-                        x = val.parse().ok();
-                    } else if let Some(val) = line.strip_prefix("Y=") {
-                        y = val.parse().ok();
-                    }
-                }
-                if let (Some(x), Some(y)) = (x, y) {
-                    return Some((x, y));
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // CoreGraphics cursor position
-        if let Ok(output) = std::process::Command::new("sh")
-            .args(["-c", "python3 -c \"from Quartz import CGEventGetLocation, CGEventCreate; e=CGEventCreate(None); p=CGEventGetLocation(e); print(int(p.x), int(p.y))\""])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
-                if parts.len() == 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].parse(), parts[1].parse()) {
-                        return Some((x, y));
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Win32 GetCursorPos
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args([
-                "-Command",
-                "[System.Windows.Forms.Cursor]::Position | ForEach-Object { \"$($_.X) $($_.Y)\" }",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
-                if parts.len() == 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].parse(), parts[1].parse()) {
-                        return Some((x, y));
-                    }
-                }
-            }
-        }
-    }
-
-    None
+/// Stop the dictation in progress from the overlay's cancel button, exactly as
+/// Escape does.
+#[tauri::command]
+#[specta::specta]
+fn cancel_dictation(app: AppHandle) {
+    shortcut_session::cancel_active(&app);
 }
 
 #[tauri::command]
@@ -2098,6 +2044,7 @@ pub fn run() {
             show_settings,
             show_overlay,
             hide_overlay,
+            cancel_dictation,
             audio_devices::get_audio_devices,
             load_settings,
             save_settings,

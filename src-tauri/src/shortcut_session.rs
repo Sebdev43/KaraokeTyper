@@ -247,6 +247,8 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
             state
                 .last_latency_ms
                 .store(latency.max(1), Ordering::Relaxed);
+            // The idle status went out before the paste: Settings re-reads on this.
+            let _ = app_handle.emit("latency-measured", latency);
             crate::dev_log!(
                 "[TIMING] T+{}ms: ========== SESSION COMPLETE ({} ms after release) ==========",
                 t0.elapsed().as_millis(),

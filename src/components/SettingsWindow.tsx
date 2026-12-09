@@ -215,18 +215,21 @@ function SettingsWindow() {
   const keyDelayMsRef = useRef(60);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
 
-  // Footer facts: refreshed on open and whenever a dictation ends (the backend
-  // goes back to idle), so the latency shown is the last one measured.
+  // Footer facts: refreshed on open, on every return to idle (engine changes) and
+  // when a dictation's latency has been measured.
   useEffect(() => {
     const refresh = () => {
       void commands.getRuntimeStatus().then(setRuntimeStatus);
     };
     refresh();
-    const unlisten = listen<{ status: string }>("status-changed", (event) => {
+    const unlistenStatus = listen<{ status: string }>("status-changed", (event) => {
       if (event.payload.status === "idle") refresh();
     });
+    // Sent after the paste, once the latency is known (idle is announced before it).
+    const unlistenLatency = listen("latency-measured", refresh);
     return () => {
-      void unlisten.then((stop) => stop());
+      void unlistenStatus.then((stop) => stop());
+      void unlistenLatency.then((stop) => stop());
     };
   }, []);
 

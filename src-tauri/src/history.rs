@@ -156,8 +156,21 @@ fn write_file(path: &Path, data: &HistoryFile) -> Result<(), String> {
     }
     let json = serde_json::to_string(data).map_err(|e| format!("History: {e}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("History: {e}"))?;
+    write_private(&tmp, json.as_bytes()).map_err(|e| format!("History: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("History: {e}"))
+}
+
+/// Dictated text is private: readable by the user only where the OS allows it.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -207,6 +220,17 @@ mod tests {
         let ids: std::collections::HashSet<u32> =
             reloaded.view().entries.iter().map(|e| e.id).collect();
         assert_eq!(ids.len(), MAX_ENTRIES, "ids stay unique across a reload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempPath::new("mode");
+        let store = HistoryStore::load(tmp.0.clone());
+        store.add("secret", 0.0).unwrap();
+        let mode = std::fs::metadata(&tmp.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

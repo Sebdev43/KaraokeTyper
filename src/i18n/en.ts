@@ -111,9 +111,9 @@ export const en: Dict = {
     languageAuto: "Automatic detection",
     spokenLanguage: "Dictation language",
     spokenLanguageHelp:
-      "The language Whisper transcribes. It has no effect on the language of this window. " +
-      "Parakeet detects by itself and cannot be told: naming a language therefore keeps long " +
-      "dictations on Whisper.",
+      "The language of the dictation: Whisper and Canary are told it and keep to it. Parakeet " +
+      "detects by itself and cannot be told: naming a language therefore keeps long " +
+      "dictations on Whisper. No effect on the language of this window.",
   },
   performance: {
     title: "Performance",
@@ -122,12 +122,23 @@ export const en: Dict = {
     detecting: "Detecting...",
     cpuOnly: "CPU only",
     vramSuffix: (amount: string) => ` (${amount} VRAM)`,
-    recommendedModel: "Largest model recommended for your GPU:",
+    recommendedModel: "Largest Whisper model recommended for your GPU:",
     vramWarning: (model: string, recommended: string) =>
       `Your current model (${model}) may exceed the available VRAM and crash. Try ${recommended}.`,
     currentMode: "Current mode",
     runningNormally: "Running normally",
     gpuActive: "GPU active",
+    gpuActiveCuda: "GPU active (CUDA)",
+    providerCuda: "CUDA",
+    providerCpu: "CPU",
+    onnxFallback: {
+      no_cuda_build: () => "No CUDA on this platform: Parakeet and Canary run on the CPU.",
+      gpu_off: () => "GPU acceleration is off: Parakeet and Canary run on the CPU.",
+      no_nvidia: () => "No NVIDIA GPU detected: Parakeet and Canary run on the CPU.",
+      provider_unavailable: (detail: string | null) =>
+        "CUDA unavailable (CUDA 12 and cuDNN 9 not found?): Parakeet and Canary run on the CPU." +
+        (detail ? ` Detail: ${detail}` : ""),
+    },
     cpuMode: "CPU mode",
     gpuDisabledAfter: (count: number) => `GPU disabled after ${count} failures`,
     gpuFailures: (count: number) => `${count} GPU failure(s) recorded`,

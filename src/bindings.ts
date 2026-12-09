@@ -339,6 +339,19 @@ async getGpuStatus() : Promise<Result<GpuStatus, string>> {
 }
 },
 /**
+ * Execution provider the ONNX engines (Parakeet, Canary) get for `use_gpu`, with the
+ * reason when it is the CPU. The first call loads the CUDA provider to find out,
+ * hence the blocking pool.
+ */
+async getOnnxAccelStatus(useGpu: boolean) : Promise<Result<OnnxAccelStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_onnx_accel_status", { useGpu }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Reset GPU failure counter (allows retrying GPU after fixes)
  */
 async resetGpuFailureCount() : Promise<Result<string, string>> {
@@ -663,6 +676,42 @@ files?: ModelFile[];
 sha256?: string }
 export type ModelUnloadTimeout = "Never" | "Min5" | "Min15" | "Hour1"
 export type OllamaStatus = { available: boolean; model: string; url: string }
+/**
+ * Where the ONNX engines (Parakeet, Canary) run, for the settings performance card.
+ */
+export type OnnxAccelStatus = {
+/**
+ * Whether the ONNX Runtime session uses the CUDA provider.
+ */
+cuda: boolean;
+/**
+ * Why it runs on the CPU, when it does.
+ */
+fallback: OnnxFallbackReason | null;
+/**
+ * Loader error behind `ProviderUnavailable` (missing CUDA 12 / cuDNN 9 library, ...).
+ */
+detail: string | null }
+/**
+ * Why the ONNX engines (Parakeet, Canary) run on the CPU rather than CUDA.
+ */
+export type OnnxFallbackReason =
+/**
+ * This platform's ONNX Runtime has no CUDA provider.
+ */
+"no_cuda_build" |
+/**
+ * GPU acceleration is off in the settings.
+ */
+"gpu_off" |
+/**
+ * No NVIDIA GPU or driver found.
+ */
+"no_nvidia" |
+/**
+ * The CUDA provider failed to load; see `detail`.
+ */
+"provider_unavailable"
 /**
  * A file or directory sitting in the models folder that no catalogue entry
  * claims any more: a model left behind by a format change, a download

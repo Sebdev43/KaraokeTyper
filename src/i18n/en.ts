@@ -195,10 +195,13 @@ export const en: Dict = {
       "GNOME Shell extension for automatic terminal detection. Uses Ctrl+Shift+V in terminals and Ctrl+V elsewhere.",
     active: "Active",
     installedDisabled: "Installed (disabled)",
+    pendingLogin: "Enabled — waiting for re-login",
+    pendingLoginHelp:
+      "GNOME will load the extension at your next login. Meanwhile, fallback detection is used.",
+    enabling: "Enabling…",
     notInstalled: "Not installed",
     autoDetection: "Automatic detection active",
     fallbackDetection: "Fallback detection in use",
-    installed: "Installed",
     installExtension: "Install the extension",
     confirmInstallTitle: "Terminal extension",
     confirmInstallBody:
@@ -209,9 +212,7 @@ export const en: Dict = {
     reasons: {
       out_of_date: "Your GNOME version refuses this version of the extension. Update KaraokeTyper.",
       user_extensions_disabled:
-        "Extensions are turned off in GNOME. Turn them back on in the Extensions app (switch at the top), then click Enable.",
-      needs_relogin:
-        "Extension enabled. GNOME will load it at your next login: log out and back in whenever it suits you.",
+        "Extensions are turned off in GNOME. Turn them back on in the Extensions app (switch at the top).",
       error: "GNOME could not load the extension. Click Enable to try again.",
       disabled: "Extension disabled. Click Enable.",
     },

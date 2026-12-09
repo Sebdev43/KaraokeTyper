@@ -1443,7 +1443,13 @@ impl TextOutput {
         subcommand: &str,
         rest: &[&str],
     ) -> Result<std::process::Output, String> {
-        let output = std::process::Command::new("xdotool")
+        let mut command = std::process::Command::new("xdotool");
+        // xdotool decodes its text argument with the process locale: under a non-UTF-8
+        // one (LANG unset, `C`), typing stops at the first accented character.
+        if !Self::locale_is_utf8(|name| std::env::var(name).ok()) {
+            command.env("LC_ALL", "C.UTF-8");
+        }
+        let output = command
             .arg(subcommand)
             .arg("--clearmodifiers")
             .args(rest)
@@ -1462,6 +1468,19 @@ impl TextOutput {
         }
 
         Ok(output)
+    }
+
+    /// Whether the effective `LC_CTYPE` (`LC_ALL`, then `LC_CTYPE`, then `LANG`, the
+    /// first one set and non-empty) names a UTF-8 charset.
+    #[cfg(target_os = "linux")]
+    fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
+        ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .find_map(|name| var(name).filter(|v| !v.is_empty()))
+            .is_some_and(|v| {
+                let v = v.to_ascii_lowercase();
+                v.contains("utf-8") || v.contains("utf8")
+            })
     }
 
     /// Map a direct typing tool's exit status to this module's `Result` convention.
@@ -2121,6 +2140,35 @@ mod tests {
                 args,
                 ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
             );
+        }
+
+        #[test]
+        fn test_locale_is_utf8_follows_posix_precedence() {
+            let env = |pairs: &'static [(&'static str, &'static str)]| {
+                move |name: &str| {
+                    pairs
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| v.to_string())
+                }
+            };
+            assert!(!TextOutput::locale_is_utf8(env(&[])));
+            assert!(!TextOutput::locale_is_utf8(env(&[("LANG", "C")])));
+            assert!(TextOutput::locale_is_utf8(env(&[("LANG", "fr_FR.UTF-8")])));
+            assert!(TextOutput::locale_is_utf8(env(&[("LANG", "en_US.utf8")])));
+            // LC_ALL wins over LANG, and an empty value is skipped.
+            assert!(!TextOutput::locale_is_utf8(env(&[
+                ("LC_ALL", "C"),
+                ("LANG", "fr_FR.UTF-8")
+            ])));
+            assert!(TextOutput::locale_is_utf8(env(&[
+                ("LC_ALL", ""),
+                ("LANG", "fr_FR.UTF-8")
+            ])));
+            assert!(TextOutput::locale_is_utf8(env(&[
+                ("LC_CTYPE", "C.UTF-8"),
+                ("LANG", "C")
+            ])));
         }
 
         #[test]

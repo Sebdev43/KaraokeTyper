@@ -9,6 +9,7 @@ import {
   Clock,
   Cpu,
   Download,
+  History as HistoryIcon,
   Info,
   Keyboard,
   Languages,
@@ -28,9 +29,11 @@ import {
   type AppConfig,
   commands,
   type OrphanedModel,
+  type RuntimeStatus,
   type ShortcutActivation,
   type UiLanguage,
 } from "@/bindings";
+import { HistorySection } from "@/components/HistorySection";
 import { UpdateChecker } from "@/components/UpdateChecker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -69,6 +72,15 @@ interface DownloadProgress {
 /** Bounds and default of the hold-or-toggle threshold, mirrored by the backend clamp. */
 const HOLD_THRESHOLD = { min: 100, max: 1000, step: 50, default: 300 } as const;
 
+/**
+ * Longest dictation Parakeet is trusted with once a language is named, mirroring
+ * `PARAKEET_LANGUAGE_SAFE_SECS` in `src-tauri/src/stt/hybrid.rs`.
+ *
+ * The backend applies the cap; this copy only exists so the screen can say so instead
+ * of showing a handover value that is not the one being used.
+ */
+const PARAKEET_LANGUAGE_SAFE_SECS = 20;
+
 const clampHoldThreshold = (ms: number) =>
   Math.min(HOLD_THRESHOLD.max, Math.max(HOLD_THRESHOLD.min, Math.round(ms)));
 
@@ -76,7 +88,10 @@ const clampHoldThreshold = (ms: number) =>
 const activationModes = (t: Dict): Record<ShortcutActivation, { label: string; help: string }> => ({
   Hold: { label: t.shortcut.hold, help: t.shortcut.holdHelp },
   Toggle: { label: t.shortcut.toggle, help: t.shortcut.toggleHelp },
-  HoldOrToggle: { label: t.shortcut.holdOrToggle, help: t.shortcut.holdOrToggleHelp },
+  HoldOrToggle: {
+    label: t.shortcut.holdOrToggle,
+    help: t.shortcut.holdOrToggleHelp,
+  },
 });
 
 function SettingsWindow() {
@@ -201,6 +216,25 @@ function SettingsWindow() {
   // saving a literal would silently overwrite whatever the backend holds, and fight the
   // migration in config.rs on every save. Default mirrors DEFAULT_KEY_DELAY_MS there.
   const keyDelayMsRef = useRef(60);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+
+  // Footer facts: refreshed on open, on every return to idle (engine changes) and
+  // when a dictation's latency has been measured.
+  useEffect(() => {
+    const refresh = () => {
+      void commands.getRuntimeStatus().then(setRuntimeStatus);
+    };
+    refresh();
+    const unlistenStatus = listen<{ status: string }>("status-changed", (event) => {
+      if (event.payload.status === "idle") refresh();
+    });
+    // Sent after the paste, once the latency is known (idle is announced before it).
+    const unlistenLatency = listen("latency-measured", refresh);
+    return () => {
+      void unlistenStatus.then((stop) => stop());
+      void unlistenLatency.then((stop) => stop());
+    };
+  }, []);
 
   // One source of truth for what this window is written in: whatever the store
   // holds, whether it came from the backend on load, from the select below, or
@@ -436,7 +470,10 @@ function SettingsWindow() {
     try {
       const result = await commands.resetGpuFailureCount();
       if (result.status === "ok") {
-        await message(result.data, { title: t.performance.gpuResetTitle, kind: "info" });
+        await message(result.data, {
+          title: t.performance.gpuResetTitle,
+          kind: "info",
+        });
         // Reload GPU info and status to reflect changes
         await loadGpuInfo();
         await loadGpuStatus();
@@ -561,6 +598,18 @@ function SettingsWindow() {
       void unlistenComplete.then((fn) => fn());
     };
   }, [loadInstalledModels, setDownloadProgress]);
+
+  // Picked from the tray: already saved, so mirror it here or a later Save from
+  // this window would write the old value back.
+  useEffect(() => {
+    const unlisten = listen<string>("spoken-language-changed", (event) => {
+      setLanguage(event.payload);
+      if (loadedEngineRef.current) loadedEngineRef.current.language = event.payload;
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [setLanguage]);
 
   const startShortcutCapture = () => {
     if (isCapturing) return;
@@ -860,6 +909,12 @@ function SettingsWindow() {
   // Hybrid mode only makes sense with Whisper as primary: `model` is one field, so a
   // Parakeet primary has no Whisper model to hand long dictations to.
   const hybridAvailable = sttBackend === "whisper";
+  // Mirrors `HybridPolicy::effective_threshold_secs` in src-tauri/src/stt/hybrid.rs:
+  // Parakeet detects the language itself and cannot be told one, so naming a language
+  // holds its share of the work down. Kept in sync by hand — a Rust constant does not
+  // cross into the bundle.
+  const languageCapsThreshold =
+    language !== "auto" && hybridThresholdSecs > PARAKEET_LANGUAGE_SAFE_SECS;
   const parakeetInstalled = installedModels.some(
     (m) => m.engine_type === "parakeet" && m.installed,
   );
@@ -960,6 +1015,7 @@ function SettingsWindow() {
             { id: "feedback", icon: Volume2, label: t.nav.sounds },
             { id: "unload", icon: Clock, label: t.nav.unload },
             { id: "ollama", icon: SpellCheck, label: t.nav.ollama },
+            { id: "history", icon: HistoryIcon, label: t.nav.history },
             { id: "about", icon: Info, label: t.nav.about },
           ].map(({ id, icon: Icon, label }) => (
             <button
@@ -1207,6 +1263,7 @@ function SettingsWindow() {
                     <SelectContent>
                       <SelectItem value="whisper">{t.stt.backendWhisper}</SelectItem>
                       <SelectItem value="parakeet">{t.stt.backendParakeet}</SelectItem>
+                      <SelectItem value="canary">{t.stt.backendCanary}</SelectItem>
                       <SelectItem value="sense-voice" disabled>
                         {t.stt.backendSenseVoice}
                       </SelectItem>
@@ -1291,6 +1348,14 @@ function SettingsWindow() {
                         value={[hybridThresholdSecs]}
                         onValueChange={([v]) => setHybridThresholdSecs(v)}
                       />
+                      {languageCapsThreshold && (
+                        <p className="text-xs text-muted-foreground">
+                          {t.stt.hybridLanguageCapped(
+                            hybridThresholdSecs,
+                            PARAKEET_LANGUAGE_SAFE_SECS,
+                          )}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1302,6 +1367,7 @@ function SettingsWindow() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
+                      <SelectItem value="auto">{t.stt.languageAuto}</SelectItem>
                       <SelectItem value="fr">Français (French)</SelectItem>
                       <SelectItem value="en">English</SelectItem>
                       <SelectItem value="es">Español (Spanish)</SelectItem>
@@ -1896,6 +1962,15 @@ function SettingsWindow() {
               </CardContent>
             </Card>
 
+            {/* Transcription history */}
+            <div
+              ref={(el) => {
+                sectionRefs.current.history = el;
+              }}
+            >
+              <HistorySection />
+            </div>
+
             {/* About */}
             <Card
               ref={(el) => {
@@ -1932,6 +2007,19 @@ function SettingsWindow() {
 
       {/* Fixed Footer */}
       <div className="flex-none flex items-center justify-end gap-4 px-6 py-4 border-t border-border">
+        {runtimeStatus && (
+          <p className="mr-auto text-xs text-muted-foreground tabular-nums">
+            {t.footer.engine(
+              runtimeStatus.engine,
+              runtimeStatus.model,
+              runtimeStatus.gpu ? t.footer.gpu : t.footer.cpu,
+            )}
+            {" · "}
+            {runtimeStatus.last_latency_ms === null
+              ? t.footer.noLatency
+              : t.footer.latency(runtimeStatus.last_latency_ms)}
+          </p>
+        )}
         {saveStatus && (
           <output
             aria-live="polite"

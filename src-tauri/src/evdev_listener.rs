@@ -8,7 +8,7 @@ use tauri::AppHandle;
 
 use crate::config::AppConfig;
 use crate::shortcut_activation::{KeyEvent, SharedMachine};
-use crate::shortcut_session::{feed_key, spawn_effect_executor, EffectQueue};
+use crate::shortcut_session::{cancel_key, feed_key, spawn_effect_executor, EffectQueue};
 
 /// Shared listener state so `reconfigure()` can swap the hotkey AND spawn
 /// additional device monitors when the new shortcut targets a different
@@ -504,6 +504,14 @@ fn monitor_input_device(config: &DeviceMonitorConfig) -> Result<(), String> {
                 } else {
                     false
                 };
+
+                if key == KeyCode::KEY_ESC && pressed && !is_trigger {
+                    cancel_key(
+                        &config.app_handle,
+                        &config.state.machine,
+                        &config.state.effects,
+                    );
+                }
 
                 if is_trigger {
                     // Check if all required modifiers are pressed

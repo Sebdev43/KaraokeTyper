@@ -35,6 +35,7 @@ export const en: Dict = {
     sounds: "Sounds",
     unload: "Unloading",
     ollama: "Ollama",
+    history: "History",
     about: "About",
   },
   save: {
@@ -84,10 +85,12 @@ export const en: Dict = {
     backend: "STT engine (self-hosted)",
     backendWhisper: "Whisper · general purpose, 99 languages",
     backendParakeet: "Parakeet V3 · FR + 24 EU languages, very accurate (recommended)",
+    backendCanary:
+      "Canary · FR/EN/DE/ES (180M Flash) or 25 EU languages (1B v2), pick the language",
     backendSenseVoice: "SenseVoice · multilingual (FR/EN/ES/DE), coming soon",
     backendMoonshine: "Moonshine · ultra light (EN), coming soon",
     backendHelp:
-      "100% local. Parakeet V3 auto-detects the language within its set of 25. Whisper takes an explicit one.",
+      "100% local. Parakeet V3 auto-detects the language within its set of 25. Whisper and Canary take an explicit one; on “auto”, Canary uses the interface language.",
     activeModel: "Active model",
     comingSoonSuffix: " (coming soon)",
     notInstalledSuffix: " (not installed)",
@@ -104,9 +107,17 @@ export const en: Dict = {
     hybridParakeetMissing:
       'Parakeet V3 is not installed: every dictation goes through Whisper until you download it under "Models" below.',
     hybridThreshold: (seconds: number) => `Switch to Whisper past ${seconds} s`,
+    hybridLanguageCapped: (configured: number, capped: number) =>
+      `You picked a language, and Parakeet cannot be told one: it detects by itself, and on a ` +
+      `long dictation it braids two languages into the same sentence. So the handover to ` +
+      `Whisper happens at ${capped}s instead of ${configured}s — Whisper is given the language ` +
+      `and holds it. Choose "Automatic detection" to use your ${configured}s.`,
+    languageAuto: "Automatic detection",
     spokenLanguage: "Dictation language",
     spokenLanguageHelp:
-      "The language the engine transcribes. It has no effect on the language of this window.",
+      "The language Whisper transcribes. It has no effect on the language of this window. " +
+      "Parakeet detects by itself and cannot be told: naming a language therefore keeps long " +
+      "dictations on Whisper.",
   },
   performance: {
     title: "Performance",
@@ -259,10 +270,51 @@ export const en: Dict = {
     record: "Record",
     lastTranscription: "Last transcription:",
   },
+  history: {
+    title: "Dictation history",
+    keep: "Keep the latest dictations",
+    keepHelp:
+      "The last 50 texts stay on this machine, so a dictation whose typing failed can be recovered. Turning this off erases the history.",
+    empty: "No dictation recorded yet.",
+    copy: "Copy to clipboard",
+    delete: "Delete this dictation",
+    clearAll: "Clear all",
+    clearConfirm: "Clear the whole dictation history? This cannot be undone.",
+    disableConfirm: "Turning the history off erases the dictations kept so far. Continue?",
+    copied: "Copied to clipboard.",
+    deleted: "Dictation deleted.",
+    cleared: "History cleared.",
+    enabledNow: "History turned on.",
+    disabledNow: "History turned off and erased.",
+    failed: (reason: string) => `Error: ${reason}`,
+  },
+  footer: {
+    engine: (engine: string, model: string, device: string) => `${engine} (${model}) on ${device}`,
+    gpu: "GPU",
+    cpu: "CPU",
+    latency: (ms: number) => `last dictation typed ${ms} ms after release`,
+    noLatency: "no dictation measured since start",
+  },
   overlay: {
     ready: "Ready",
-    listening: "Listening...",
-    processing: "Processing",
-    ai: "AI...",
+    starting: "Starting mic…",
+    listening: "Listening…",
+    done: "Text typed",
+    cancelled: "Dictation cancelled",
+    cancel: "Cancel dictation (Esc)",
+    processing: "Transcribing…",
+    transcribingWith: (engine: string) => `Transcribing · ${engine}`,
+    errors: {
+      no_audio: "No sound recorded — check the selected mic",
+      mic_failed: "The mic did not start — check Settings → Audio",
+      model_missing: "Model missing — download it in Settings → Models",
+      timeout: "Transcription took too long and was dropped — try again",
+      transcription_failed: "Transcription failed — try again",
+      typing_failed: "Text not typed — recover it in Settings → History",
+    },
+    noSound: "No sound — check the mic",
+    listeningBackup: "Listening · backup mic",
+    backupMic: (wanted: string, using: string) =>
+      `Chosen mic missing (${wanted}): dictating with ${using}`,
   },
 };

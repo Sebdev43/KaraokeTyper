@@ -36,6 +36,7 @@ mod config;
 mod glibc_compat;
 mod gnome_extension;
 mod gpu;
+mod history;
 mod i18n;
 mod keyboard_listener;
 mod memory;
@@ -43,14 +44,18 @@ mod model_downloader;
 mod ollama_client;
 mod output;
 mod resampler;
+mod session_feedback;
 mod shortcut_activation;
 mod shortcut_session;
 mod stt;
 mod text_processing;
+mod tray_language;
 mod updater;
 mod vad;
 
 // Linux-specific modules
+#[cfg(debug_assertions)]
+mod e2e_trigger;
 #[cfg(target_os = "linux")]
 mod evdev_listener;
 
@@ -93,6 +98,20 @@ pub struct GpuInfo {
     pub recommended_model: Option<String>,
 }
 
+/// What the settings footer shows: the engine that will run the next dictation,
+/// where it runs, and how long the last one took.
+#[derive(Clone, Serialize, Type)]
+pub struct RuntimeStatus {
+    /// Short engine name ("Whisper", "Parakeet").
+    pub engine: String,
+    /// Model the engine runs (the configured Whisper model, or the engine's own).
+    pub model: String,
+    /// Whether that engine runs on the GPU.
+    pub gpu: bool,
+    /// Release → text typed of the last dictation, if one completed this session.
+    pub last_latency_ms: Option<u32>,
+}
+
 /// GPU status for real-time monitoring and events
 #[derive(Clone, Serialize, Type)]
 pub struct GpuStatus {
@@ -122,6 +141,14 @@ pub(crate) struct AppState {
     pub recording_start_time: Arc<Mutex<Option<std::time::Instant>>>,
     last_stt_activity: Arc<std::sync::atomic::AtomicU64>,
     idle_watcher_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised by Escape while a dictation is being transcribed: the pipeline drops
+    /// the text instead of typing it. Cleared when the next session starts.
+    pub(crate) cancel_requested: std::sync::atomic::AtomicBool,
+    /// Release → text typed of the last dictation that reached the target window,
+    /// in milliseconds; 0 until one has.
+    pub(crate) last_latency_ms: std::sync::atomic::AtomicU32,
+    /// The last dictations, kept locally so a failed paste loses nothing.
+    pub(crate) history: Arc<history::HistoryStore>,
 }
 
 /// Everything `TextOutput` needs, read from the config in one go.
@@ -164,14 +191,14 @@ impl AppState {
         }
     }
 
-    /// Route on the raw duration, then run the inference off the async runtime.
+    /// Run the inference on `lane` (see `EngineSlots::lane_for_recording`) off the
+    /// async runtime.
     async fn transcribe(
         &self,
-        duration_secs: f32,
+        lane: stt::SttLane,
         padded_audio: Vec<f32>,
         prompt_for_whisper: Option<String>,
     ) -> Result<String, String> {
-        let lane = self.engines.lane_for_recording(&self.config, duration_secs);
         let engines = self.engines.clone();
         let config = Arc::clone(&self.config);
         tokio::task::spawn_blocking(move || {
@@ -198,6 +225,12 @@ impl Default for AppState {
             recording_start_time: Arc::new(Mutex::new(None)),
             last_stt_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idle_watcher_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_requested: std::sync::atomic::AtomicBool::new(false),
+            last_latency_ms: std::sync::atomic::AtomicU32::new(0),
+            history: Arc::new(history::HistoryStore::load(
+                history::default_path()
+                    .unwrap_or_else(|| std::env::temp_dir().join("karaoketyper-history.json")),
+            )),
         }
     }
 }
@@ -300,7 +333,7 @@ fn save_debug_wav(audio_data: &[f32], path: &std::path::PathBuf) -> Result<(), S
 #[specta::specta]
 async fn init_stt(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let config = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         config.clone()
     };
 
@@ -377,9 +410,14 @@ async fn init_stt(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let device_name = {
-            let config = state.config.lock().unwrap();
+            let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
             config.audio_device_name.clone()
         };
+        // Tell the overlay when the chosen microphone is missing and which one stands in.
+        let notice_handle = app_handle.clone();
+        capture.set_device_notifier(Arc::new(move |notice| {
+            let _ = notice_handle.emit("audio-device", notice);
+        }));
         dev_log!("[AUDIO] Spawning audio worker (pre-open)...");
         match capture.open_stream(device_name.as_deref()) {
             Ok(()) => dev_log!("[AUDIO] ✅ Audio worker spawned — stream opening in background"),
@@ -413,7 +451,7 @@ async fn check_ollama_status(
     state: State<'_, AppState>,
 ) -> Result<ollama_client::OllamaStatus, String> {
     let (url, model, enabled) = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             cfg.ollama_url
                 .clone()
@@ -463,23 +501,29 @@ pub(crate) async fn do_start_recording(
         t0.elapsed().as_millis()
     );
 
-    let activation = state
-        .config
+    // While on a stand-in, look for the preferred device off the async runtime and
+    // outside the capture lock: pactl or a cpal enumeration can take a while.
+    let preferred_present = if state
+        .audio_capture
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .shortcut_activation;
-    app_handle
-        .emit(
-            "status-changed",
-            StatusEvent {
-                status: "recording".to_string(),
-                message: recording_status_message(activation).to_string(),
-            },
-        )
-        .ok();
+        .on_fallback()
+    {
+        let wanted = state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_device_name
+            .clone();
+        tokio::task::spawn_blocking(move || audio::preferred_device_present(wanted.as_deref()))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     // Open worker if not already running, then send Start command
-    {
+    let ready = {
         let mut capture = state
             .audio_capture
             .lock()
@@ -506,6 +550,7 @@ pub(crate) async fn do_start_recording(
             capture.stream_failed(),
             capture.opened_device().as_deref(),
             device_name.as_deref(),
+            capture.preferred_returned(preferred_present),
         ) {
             dev_log!(
                 "[TIMING] T+{}ms: Spawning audio worker...",
@@ -527,26 +572,166 @@ pub(crate) async fn do_start_recording(
         }
 
         // Send Start command — queued in channel, processed after stream is ready
-        if let Err(e) = capture.start_recording() {
-            capture.end_session();
-            return Err(e);
+        match capture.start_recording() {
+            Ok(ready) => ready,
+            Err(e) => {
+                capture.end_session();
+                return Err(e);
+            }
         }
-    }
-
-    // Play start sound (non-blocking, in separate thread)
-    {
-        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        if cfg.audio_feedback_enabled {
-            let vol = cfg.audio_feedback_volume;
-            audio_feedback::play_start_sound(vol);
-        }
-    }
+    };
 
     dev_log!(
-        "[TIMING] T+{}ms: Start command sent",
+        "[TIMING] T+{}ms: Start command sent, waiting for the microphone",
         t0.elapsed().as_millis()
     );
+
+    // "Recording" is only said once the mic delivers: before that, words spoken
+    // after the cue would be lost on a cold (ALSA/Bluetooth) stream.
+    let mut ready_rx = ready;
+    let mut reopened = false;
+    loop {
+        let outcome = tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(audio::STARTUP_STREAM_TIMEOUT)
+        })
+        .await
+        .unwrap_or(Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        let Err(failure) = outcome else { break };
+
+        let mut capture = state
+            .audio_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !capture.session_in_flight() {
+            // Stopped before the mic delivered: the stop path owns the outcome.
+            return Err("Recording stopped before the microphone started".to_string());
+        }
+        // Disconnected while still claimed: the worker exited (idle close or a
+        // lost device) just as the Start was queued. Reopen once.
+        if failure == std::sync::mpsc::RecvTimeoutError::Disconnected && !reopened {
+            reopened = true;
+            dev_log!("[AUDIO] Worker exited under a queued Start — reopening");
+            let device_name = state
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audio_device_name
+                .clone();
+            let restarted = capture
+                .open_stream(device_name.as_deref())
+                .and_then(|()| capture.try_begin_session())
+                .and_then(|()| capture.start_recording());
+            match restarted {
+                Ok(rx) => {
+                    ready_rx = rx;
+                    continue;
+                }
+                Err(e) => {
+                    capture.end_session();
+                    drop(capture);
+                    emit_idle(&app_handle, "Microphone did not start");
+                    return Err(e);
+                }
+            }
+        }
+        capture.end_session();
+        drop(capture);
+        emit_idle(&app_handle, "Microphone did not start");
+        return Err("Microphone did not deliver audio in time".to_string());
+    }
+    dev_log!("[TIMING] T+{}ms: microphone live", t0.elapsed().as_millis());
+    overlay_mic_live(&app_handle);
+    spawn_mic_level_feed(&app_handle, Arc::clone(&state.audio_capture));
+
+    let (activation, feedback) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            cfg.shortcut_activation,
+            cfg.audio_feedback_enabled
+                .then_some(cfg.audio_feedback_volume),
+        )
+    };
+    app_handle
+        .emit(
+            "status-changed",
+            StatusEvent {
+                status: "recording".to_string(),
+                message: recording_status_message(activation).to_string(),
+            },
+        )
+        .ok();
+
+    // The beep is played after the mic is live, with capture suppressed so it
+    // never reaches the transcription.
+    if let Some(vol) = feedback {
+        let capture = Arc::clone(&state.audio_capture);
+        set_capture_suppressed(&capture, true);
+        let _ = tokio::task::spawn_blocking(move || {
+            audio_feedback::play_start_sound_blocking(vol);
+            // Covers the poll interval and the resampler delay: the beep's tail is
+            // still on its way through the worker when playback returns.
+            std::thread::sleep(BEEP_TAIL_GUARD);
+            set_capture_suppressed(&capture, false);
+        })
+        .await;
+    }
     Ok(())
+}
+
+/// How often the overlay meter is refreshed while recording (25 Hz).
+const MIC_LEVEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Identifies the current meter loop (see `spawn_mic_level_feed`).
+static MIC_LEVEL_FEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Publish the input level to the overlay (`mic-level`, 0..=1) until the dictation
+/// releases the capture. Reads an atomic the worker updates; never blocks it.
+fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>>) {
+    let Some(overlay) = app_handle.get_webview_window("overlay") else {
+        return;
+    };
+    // A session started within one tick of the previous one ending would otherwise
+    // keep the old loop alive next to the new one: only the latest feed runs.
+    let feed = MIC_LEVEL_FEED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        // Bounded like the claim itself: a claim leaked by a dead caller must not
+        // keep this loop alive for the rest of the process.
+        while started.elapsed() < audio::MAX_DICTATION {
+            let level = {
+                let capture = capture.lock().unwrap_or_else(|e| e.into_inner());
+                capture.session_in_flight().then(|| capture.level())
+            };
+            let Some(level) = level else { break };
+            if MIC_LEVEL_FEED.load(std::sync::atomic::Ordering::SeqCst) != feed {
+                break;
+            }
+            let _ = overlay.emit("mic-level", level);
+            tokio::time::sleep(MIC_LEVEL_INTERVAL).await;
+        }
+    });
+}
+
+/// Margin kept suppressed after the start beep ends (see `do_start_recording`).
+const BEEP_TAIL_GUARD: std::time::Duration = std::time::Duration::from_millis(60);
+
+fn set_capture_suppressed(capture: &Mutex<AudioCapture>, suppressed: bool) {
+    capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_suppressed(suppressed);
+}
+
+pub(crate) fn emit_idle(app_handle: &AppHandle, message: &str) {
+    app_handle
+        .emit(
+            "status-changed",
+            StatusEvent {
+                status: "idle".to_string(),
+                message: message.to_string(),
+            },
+        )
+        .ok();
 }
 
 #[tauri::command]
@@ -565,6 +750,40 @@ async fn stop_recording(
 /// No race condition — the worker processes Start before Stop (channel ordering).
 pub(crate) async fn do_stop_recording(
     app_handle: AppHandle,
+    state: &State<'_, AppState>,
+) -> Result<String, String> {
+    // Whatever fails below, the UI must leave "processing".
+    let result = stop_and_transcribe(&app_handle, state).await;
+    if let Err(e) = &result {
+        emit_idle(&app_handle, e);
+    }
+    result
+}
+
+/// Upper bound on one transcription: generous for a slow CPU (several times
+/// real time) but finite, so a wedged engine cannot hold the app in Processing.
+fn transcription_timeout(duration_secs: f32) -> std::time::Duration {
+    let audio = if duration_secs.is_nan() {
+        0.0
+    } else {
+        duration_secs.clamp(0.0, 3_600.0)
+    };
+    std::time::Duration::from_secs(60) + std::time::Duration::from_secs_f32(audio * 4.0)
+}
+
+/// Run `fut` with a deadline, turning the timeout into an error naming `what`.
+pub(crate) async fn with_deadline<T>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("{what} timed out after {}s", limit.as_secs())))
+}
+
+async fn stop_and_transcribe(
+    app_handle: &AppHandle,
     state: &State<'_, AppState>,
 ) -> Result<String, String> {
     // Get t0 from AppState for timing
@@ -590,7 +809,7 @@ pub(crate) async fn do_stop_recording(
 
     // Play stop sound (non-blocking, in separate thread)
     {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         if cfg.audio_feedback_enabled {
             let vol = cfg.audio_feedback_volume;
             audio_feedback::play_stop_sound(vol);
@@ -611,8 +830,10 @@ pub(crate) async fn do_stop_recording(
             .unwrap_or_else(|e| e.into_inner());
         capture.stop_recording()?
     };
-    // Mutex is released — now block waiting for the worker's reply
-    let audio_data = stop_handle.wait()?;
+    // Mutex is released — wait for the worker's reply off the async runtime.
+    let audio_data = tokio::task::spawn_blocking(move || stop_handle.wait())
+        .await
+        .map_err(|e| format!("Audio stop task panicked: {e}"))??;
 
     // Raw capture length is what the hybrid routing compares against the threshold;
     // the padding added below is silence and must not count.
@@ -640,17 +861,23 @@ pub(crate) async fn do_stop_recording(
         }
     }
 
-    if audio_data.is_empty() {
+    // Checked before the emptiness test: the VAD drops digital silence, so a muted
+    // microphone would otherwise read as a generic "no audio".
+    let peak = state
+        .audio_capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_peak();
+    if audio::is_digital_silence(peak) {
+        dev_log!("[AUDIO] The microphone sent only digital silence — nothing to transcribe");
         app_handle
-            .emit(
-                "status-changed",
-                StatusEvent {
-                    status: "idle".to_string(),
-                    message: "No audio captured".to_string(),
-                },
-            )
+            .emit("mic-silent", audio::MicSilentEvent { duration_secs })
             .ok();
-        return Err("No audio data captured".to_string());
+        return Err("No audio captured: the microphone sent only silence".to_string());
+    }
+
+    if audio_data.is_empty() {
+        return Err("No audio captured".to_string());
     }
 
     dev_log!(
@@ -694,7 +921,7 @@ pub(crate) async fn do_stop_recording(
 
     // Read text processing config before entering spawn_blocking
     let (custom_words, custom_words_threshold, filler_removal, stutter_collapse) = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             cfg.custom_words.clone(),
             cfg.custom_words_threshold,
@@ -705,7 +932,11 @@ pub(crate) async fn do_stop_recording(
 
     // Build initial_prompt from custom words to bias Whisper recognition
     let initial_prompt = text_processing::build_initial_prompt(&custom_words, {
-        &state.config.lock().unwrap().language
+        &state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .language
     });
 
     let prompt_for_whisper = if initial_prompt.is_empty() {
@@ -713,9 +944,30 @@ pub(crate) async fn do_stop_recording(
     } else {
         Some(initial_prompt.clone())
     };
-    let transcription = state
-        .transcribe(duration_secs, padded_audio, prompt_for_whisper)
-        .await?;
+    // Routed here rather than inside `transcribe` so the overlay can name the engine
+    // that is about to run instead of a generic "processing".
+    let lane = state
+        .engines
+        .lane_for_recording(&state.config, duration_secs);
+    if let Some(overlay) = app_handle.get_webview_window("overlay") {
+        let engine = match lane {
+            stt::SttLane::FastParakeet => stt::EngineType::Parakeet,
+            stt::SttLane::Primary => {
+                state
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stt_backend
+            }
+        };
+        let _ = overlay.emit("overlay-engine", session_feedback::engine_label(engine));
+    }
+    let transcription = with_deadline(
+        "Transcription",
+        transcription_timeout(duration_secs),
+        state.transcribe(lane, padded_audio, prompt_for_whisper),
+    )
+    .await?;
 
     // Update activity again after transcription
     update_stt_activity(state);
@@ -748,7 +1000,7 @@ pub(crate) async fn do_stop_recording(
     // Optional Ollama post-processing for spelling/grammar correction
     let final_text = {
         let (ollama_enabled, ollama_url, ollama_model, language) = {
-            let cfg = state.config.lock().unwrap();
+            let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
             (
                 cfg.ollama_enabled,
                 cfg.ollama_url
@@ -833,11 +1085,52 @@ async fn show_settings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-const OVERLAY_WIDTH: f64 = 300.0;
+const OVERLAY_WIDTH: f64 = 340.0;
 const OVERLAY_HEIGHT: f64 = 80.0;
+/// Gap between the top edge of the monitor and the overlay window.
+const OVERLAY_TOP_MARGIN: f64 = 20.0;
 
-/// Create the overlay window programmatically (like Handy).
-/// This gives full control over window properties that tauri.conf.json doesn't expose.
+/// Length of the overlay's fade-out. The same animation is described in two other
+/// places that must agree: `FADE_OUT_MS` in src/components/RecordingOverlay.tsx and
+/// the `.overlay-pill` transition in src/styles/overlay.css.
+const OVERLAY_FADE_OUT_MS: u64 = 180;
+
+/// How long a closing state ("done", "cancelled") stays before the overlay fades out.
+const OVERLAY_FLASH_MS: u64 = 700;
+
+/// How long a dictation error stays on screen before the overlay fades out.
+const OVERLAY_ERROR_MS: u64 = 4_000;
+
+/// Whether the overlay window is built resizable. On X11 it must be: tao turns
+/// resizing off on the first map, and GTK then sizes a non-resizable window to its
+/// content's natural size (WebKitWebView reports 200 px), so the window outgrows the
+/// box its position was computed for (Handy c530a49c). It has no decorations, so the
+/// user gains no handle to resize it.
+fn overlay_resizable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("XDG_SESSION_TYPE").map_or(true, |s| s != "wayland")
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Top-centre of `monitor`, in logical pixels, where the overlay window goes.
+fn overlay_position(monitor: &tauri::Monitor) -> tauri::LogicalPosition<f64> {
+    let scale = monitor.scale_factor();
+    let pos = monitor.position();
+    let width = f64::from(monitor.size().width) / scale;
+    tauri::LogicalPosition {
+        x: f64::from(pos.x) / scale + (width - OVERLAY_WIDTH) / 2.0,
+        y: f64::from(pos.y) / scale + OVERLAY_TOP_MARGIN,
+    }
+}
+
+/// Create the overlay window once, hidden, at startup (like Handy): showing it on a
+/// key press then costs a map, never a webview load.
 fn create_overlay_window(app_handle: &AppHandle) {
     use tauri::WebviewWindowBuilder;
 
@@ -851,7 +1144,7 @@ fn create_overlay_window(app_handle: &AppHandle) {
 
     let mut builder = WebviewWindowBuilder::new(app_handle, "overlay", url)
         .title("Recording")
-        .resizable(false)
+        .resizable(overlay_resizable())
         .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
         .shadow(false)
         .maximizable(false)
@@ -863,8 +1156,8 @@ fn create_overlay_window(app_handle: &AppHandle) {
         // `focused(false)` is only the initial state: every `show()` can hand the
         // window the focus again, and a compositor that does (GNOME Wayland) takes
         // it away from whatever the user was dictating into — the paste then lands
-        // in the wrong place. `focusable(false)` makes it permanent. The overlay
-        // has no interactive content, so it never needs the focus.
+        // in the wrong place. `focusable(false)` makes it permanent. The cancel
+        // button still receives its click: a click does not need the focus.
         .focusable(false)
         .focused(false)
         .visible(false);
@@ -874,22 +1167,20 @@ fn create_overlay_window(app_handle: &AppHandle) {
         builder = builder.transparent(true);
     }
 
-    // Position centered on primary monitor
     if let Ok(Some(monitor)) = app_handle.primary_monitor() {
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let pos = monitor.position();
-        let monitor_w = size.width as f64 / scale;
-        let monitor_x = pos.x as f64 / scale;
-        let monitor_y = pos.y as f64 / scale;
-
-        let x = monitor_x + (monitor_w - OVERLAY_WIDTH) / 2.0;
-        let y = monitor_y + 20.0;
-        builder = builder.position(x, y);
+        let at = overlay_position(&monitor);
+        builder = builder.position(at.x, at.y);
     }
 
     match builder.build() {
         Ok(_window) => {
+            // X11: without this the window manager activates the overlay when it
+            // maps, and steals the focus from the target window (Handy d2ee8717).
+            #[cfg(target_os = "linux")]
+            if let Ok(gtk_window) = _window.gtk_window() {
+                use gtk::prelude::GtkWindowExt;
+                gtk_window.set_focus_on_map(false);
+            }
             dev_log!(
                 "[OVERLAY] Window created successfully (hidden, {}x{})",
                 OVERLAY_WIDTH,
@@ -902,100 +1193,91 @@ fn create_overlay_window(app_handle: &AppHandle) {
     }
 }
 
-/// Position the overlay on the monitor where the cursor is, then show it.
-/// Called from evdev_listener, keyboard_listener, and show_overlay command.
 /// Bumped by every `show_overlay_with_state`; a delayed hide only applies if nothing
 /// showed the overlay again since it was scheduled.
 static OVERLAY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The monitor under the mouse pointer, asked of the windowing system in-process.
+/// Wayland exposes no global pointer position: the primary monitor then.
+fn cursor_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    app.cursor_position()
+        .ok()
+        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+}
+
+/// Put the overlay in `state` and make sure it is on screen.
+///
+/// On the key press path: nothing here may spawn a process or wait on I/O. The
+/// state goes out before the map, so the first frame shown already carries it.
 pub(crate) fn show_overlay_with_state(app: &AppHandle, state: &str) {
     OVERLAY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Some(window) = app.get_webview_window("overlay") {
-        // Reposition overlay centered on the monitor with the cursor
-        if let Ok(monitors) = app.available_monitors() {
-            // Try to find cursor position via xdotool (X11) or fallback
-            let cursor_pos = get_cursor_position();
-
-            if let Some((cx, cy)) = cursor_pos {
-                for monitor in &monitors {
-                    let pos = monitor.position();
-                    let size = monitor.size();
-                    let scale = monitor.scale_factor();
-
-                    // Check if cursor is within this monitor
-                    if cx >= pos.x
-                        && cx < pos.x + size.width as i32
-                        && cy >= pos.y
-                        && cy < pos.y + size.height as i32
-                    {
-                        // Center overlay horizontally, place near top
-                        let overlay_w = OVERLAY_WIDTH;
-                        let monitor_w = size.width as f64 / scale;
-                        let monitor_x = pos.x as f64 / scale;
-                        let monitor_y = pos.y as f64 / scale;
-
-                        let x = monitor_x + (monitor_w - overlay_w) / 2.0;
-                        let y = monitor_y + 20.0; // 20px from top of monitor
-
-                        let _ =
-                            window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
-                                x,
-                                y,
-                            }));
-                        dev_log!(
-                            "[OVERLAY] Positioned at ({}, {}) on monitor at ({}, {})",
-                            x,
-                            y,
-                            pos.x,
-                            pos.y
-                        );
-                        break;
-                    }
-                }
-            } else if let Some(primary) = monitors.first() {
-                // Fallback: center on primary monitor
-                let size = primary.size();
-                let scale = primary.scale_factor();
-                let pos = primary.position();
-                let overlay_w = OVERLAY_WIDTH;
-                let monitor_w = size.width as f64 / scale;
-                let monitor_x = pos.x as f64 / scale;
-                let monitor_y = pos.y as f64 / scale;
-
-                let x = monitor_x + (monitor_w - overlay_w) / 2.0;
-                let y = monitor_y + 20.0;
-
-                let _ =
-                    window.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-                dev_log!("[OVERLAY] Positioned on primary monitor at ({}, {})", x, y);
-            }
+    let Some(window) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let _ = window.emit("show-overlay", state);
+    // Placed only when it appears: an overlay already up never jumps mid-session.
+    if !window.is_visible().unwrap_or(false) {
+        if let Some(monitor) = cursor_monitor(app) {
+            let _ = window.set_position(overlay_position(&monitor));
         }
-
-        // Show window first (content is opacity:0 by default), then emit state
-        // React receives event → adds fade-in class → opacity transitions to 1
         let _ = window.show();
-        let _ = window.emit("show-overlay", state);
     }
 }
 
-/// Hide overlay: emit hide-overlay (triggers CSS fade-out), then hide window after 300ms
+/// The microphone delivers: the overlay goes from "starting" to "listening".
+pub(crate) fn overlay_mic_live(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit("overlay-mic-live", ());
+    }
+}
+
+/// Hide overlay: emit hide-overlay (triggers the CSS fade-out), then hide the
+/// window once the fade-out is over.
 pub(crate) fn hide_overlay_animated(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
         // Captured before the emit: a show racing in after this point must win.
         let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-        // Emit event → React removes fade-in class → opacity transitions to 0
         let _ = window.emit("hide-overlay", ());
-        // Hide window after fade-out animation completes (300ms) — unless a new
-        // session showed the overlay again meanwhile (a press remembered during the
-        // pipeline starts recording right as the previous one fades out).
+        // Unless a new session showed the overlay again meanwhile (a press
+        // remembered during the pipeline starts recording as this one fades out).
         let window_clone = window.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(OVERLAY_FADE_OUT_MS)).await;
             if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
                 let _ = window_clone.hide();
             }
         });
     }
+}
+
+/// Show `state` for `millis`, then fade the overlay out — unless a new session took
+/// the overlay over meanwhile.
+pub(crate) fn flash_overlay(app: &AppHandle, state: &str, millis: u64) {
+    show_overlay_with_state(app, state);
+    let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            hide_overlay_animated(&app);
+        }
+    });
+}
+
+/// A dictation reached its end: "done" (typed) or "cancelled", briefly.
+pub(crate) fn flash_overlay_outcome(app: &AppHandle, state: &str) {
+    flash_overlay(app, state, OVERLAY_FLASH_MS);
+}
+
+/// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS`.
+pub(crate) fn show_overlay_error(app: &AppHandle, error: session_feedback::OverlayError) {
+    dev_log!("[OVERLAY] Error shown: {:?}", error);
+    if let Some(window) = app.get_webview_window("overlay") {
+        // Before the state change, so the error state never renders without its text.
+        let _ = window.emit("overlay-error", error);
+    }
+    flash_overlay(app, "error", OVERLAY_ERROR_MS);
 }
 
 /// Hide the overlay at once, without the fade-out. The event still has to be emitted:
@@ -1008,75 +1290,12 @@ pub(crate) fn hide_overlay_now(app: &AppHandle) {
     }
 }
 
-/// Get cursor position (cross-platform)
-fn get_cursor_position() -> Option<(i32, i32)> {
-    #[cfg(target_os = "linux")]
-    {
-        // Try xdotool first
-        if let Ok(output) = std::process::Command::new("xdotool")
-            .args(["getmouselocation", "--shell"])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut x = None;
-                let mut y = None;
-                for line in stdout.lines() {
-                    if let Some(val) = line.strip_prefix("X=") {
-                        x = val.parse().ok();
-                    } else if let Some(val) = line.strip_prefix("Y=") {
-                        y = val.parse().ok();
-                    }
-                }
-                if let (Some(x), Some(y)) = (x, y) {
-                    return Some((x, y));
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // CoreGraphics cursor position
-        if let Ok(output) = std::process::Command::new("sh")
-            .args(["-c", "python3 -c \"from Quartz import CGEventGetLocation, CGEventCreate; e=CGEventCreate(None); p=CGEventGetLocation(e); print(int(p.x), int(p.y))\""])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
-                if parts.len() == 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].parse(), parts[1].parse()) {
-                        return Some((x, y));
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Win32 GetCursorPos
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args([
-                "-Command",
-                "[System.Windows.Forms.Cursor]::Position | ForEach-Object { \"$($_.X) $($_.Y)\" }",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
-                if parts.len() == 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].parse(), parts[1].parse()) {
-                        return Some((x, y));
-                    }
-                }
-            }
-        }
-    }
-
-    None
+/// Stop the dictation in progress from the overlay's cancel button, exactly as
+/// Escape does.
+#[tauri::command]
+#[specta::specta]
+fn cancel_dictation(app: AppHandle) {
+    shortcut_session::cancel_active(&app);
 }
 
 #[tauri::command]
@@ -1112,7 +1331,7 @@ fn recording_status_message(mode: ShortcutActivation) -> &'static str {
 #[tauri::command]
 #[specta::specta]
 async fn load_settings(state: State<'_, AppState>) -> Result<AppConfig, String> {
-    let config = state.config.lock().unwrap();
+    let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
     Ok(config.clone())
 }
 
@@ -1133,7 +1352,7 @@ async fn save_settings(
         old_backend,
         old_ui_language,
     ) = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             config.shortcut.clone(),
             config.audio_device_name.clone(),
@@ -1149,7 +1368,7 @@ async fn save_settings(
     new_config.save()?;
 
     {
-        let mut config = state.config.lock().unwrap();
+        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         *config = new_config.clone();
     }
 
@@ -1163,6 +1382,7 @@ async fn save_settings(
             let _ = tray.open_settings.set_text(i18n::msg::tray_settings());
             let _ = tray.quit.set_text(i18n::msg::tray_quit());
         }
+        tray_language::relabel(&app_handle);
         let _ = app_handle.emit("ui-language-changed", new_config.ui_language.code());
     }
 
@@ -1205,10 +1425,17 @@ async fn save_settings(
         }
     }
 
+    if old_language != new_config.language {
+        tray_language::sync(&app_handle, &new_config.language);
+    }
+
     // Re-init STT engine if backend, model, language, or GPU setting changed
     let stt_needs_reload = old_backend != new_config.stt_backend
         || old_model != new_config.model
         || old_language != new_config.language
+        // Canary on "auto" runs in the interface language (`engine_language`).
+        || (new_config.stt_backend == stt::EngineType::Canary
+            && old_ui_language != new_config.ui_language)
         || old_model_path != new_config.model_path
         || old_use_gpu != new_config.use_gpu;
     if stt_needs_reload {
@@ -1329,7 +1556,7 @@ async fn transcribe_audio(
 
     // Build initial_prompt from custom words
     let initial_prompt = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         text_processing::build_initial_prompt(&cfg.custom_words, &cfg.language)
     };
     let prompt_for_whisper = if initial_prompt.is_empty() {
@@ -1338,9 +1565,15 @@ async fn transcribe_audio(
         Some(initial_prompt)
     };
 
-    let transcription = state
-        .transcribe(duration_secs, padded_audio, prompt_for_whisper)
-        .await?;
+    let lane = state
+        .engines
+        .lane_for_recording(&state.config, duration_secs);
+    let transcription = with_deadline(
+        "Transcription",
+        transcription_timeout(duration_secs),
+        state.transcribe(lane, padded_audio, prompt_for_whisper),
+    )
+    .await?;
 
     dev_log!("[TRANSCRIBE] Result: '{}'", transcription);
 
@@ -1502,6 +1735,73 @@ fn get_gpu_info() -> Result<GpuInfo, String> {
     })
 }
 
+/// The transcription history as Settings shows it.
+#[tauri::command]
+#[specta::specta]
+fn get_history(state: State<'_, AppState>) -> history::HistoryView {
+    state.history.view()
+}
+
+/// Put one history entry on the clipboard.
+#[tauri::command]
+#[specta::specta]
+fn copy_history_entry(id: u32, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = state
+        .history
+        .text(id)
+        .ok_or_else(|| "History entry not found".to_string())?;
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn delete_history_entry(id: u32, state: State<'_, AppState>) -> Result<(), String> {
+    state.history.delete(id)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.history.clear()
+}
+
+/// Turn the history on or off; off also erases it.
+#[tauri::command]
+#[specta::specta]
+fn set_history_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.history.set_enabled(enabled)
+}
+
+/// Engine, compute device and last measured latency, for the settings footer.
+#[tauri::command]
+#[specta::specta]
+fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
+    let (engine, model, use_gpu) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (cfg.stt_backend, cfg.model.clone(), cfg.use_gpu)
+    };
+    let model = match engine {
+        stt::EngineType::Whisper => model,
+        other => other.display_name().to_string(),
+    };
+    let gpu = session_feedback::runs_on_gpu(
+        engine,
+        use_gpu,
+        cfg!(any(feature = "gpu-vulkan", feature = "gpu-metal")),
+        stt::gpu_health::is_gpu_disabled_by_failures(),
+    );
+    let latency = state
+        .last_latency_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    RuntimeStatus {
+        engine: session_feedback::engine_label(engine).to_string(),
+        model,
+        gpu,
+        last_latency_ms: (latency > 0).then_some(latency),
+    }
+}
+
 /// Get current GPU status (mode, failures, etc.)
 #[tauri::command]
 #[specta::specta]
@@ -1589,7 +1889,7 @@ async fn download_model(
         .find(|m| m.name == model_name)
         .map(|m| m.engine_type);
     let same_backend = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         downloaded_backend == Some(config.stt_backend)
     };
     if !same_backend {
@@ -1603,13 +1903,17 @@ async fn download_model(
 
     // Update config to use the new model and reinit
     {
-        let mut config = state.config.lock().unwrap();
+        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         config.model = model_name.clone();
         config.model_path = None; // Clear any stale model_path
     }
 
     // Reinitialize STT engine (release-then-load, see `EngineSlots::replace_primary`)
-    let config = state.config.lock().unwrap().clone();
+    let config = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if reload_primary_engine(&state.engines, config).await {
         app_handle
             .emit(
@@ -1793,6 +2097,7 @@ pub fn run() {
             show_settings,
             show_overlay,
             hide_overlay,
+            cancel_dictation,
             audio_devices::get_audio_devices,
             load_settings,
             save_settings,
@@ -1818,6 +2123,12 @@ pub fn run() {
             app_data::cleanup_app_data,
             get_gpu_info,
             get_gpu_status,
+            get_runtime_status,
+            get_history,
+            copy_history_entry,
+            delete_history_entry,
+            clear_history,
+            set_history_enabled,
             reset_gpu_failure_count,
             check_ollama_status,
             updater::check_for_update_cmd,
@@ -1855,7 +2166,7 @@ pub fn run() {
             // Before anything builds a label or reports an error: the backend's own
             // strings are picked from a process-wide language, and the stored
             // setting has to replace the compiled-in default first.
-            i18n::set_current(app.state::<AppState>().config.lock().unwrap().ui_language);
+            i18n::set_current(app.state::<AppState>().config.lock().unwrap_or_else(|e| e.into_inner()).ui_language);
 
             // Create overlay window programmatically (like Handy)
             // Not in tauri.conf.json — gives full control over window properties
@@ -1885,7 +2196,12 @@ pub fn run() {
             let quit_item =
                 MenuItem::with_id(app, "quit", i18n::msg::tray_quit(), true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&open_settings, &quit_item])?;
+            let spoken_language = {
+                let state = app.state::<AppState>();
+                let language = state.config.lock().unwrap_or_else(|e| e.into_inner()).language.clone();
+                tray_language::build(app.handle(), &language)?
+            };
+            let menu = Menu::with_items(app, &[&spoken_language, &open_settings, &quit_item])?;
 
             // Kept so switching language in Settings relabels the tray immediately:
             // the menu is built once at startup and never rebuilt, so without these
@@ -1911,7 +2227,11 @@ pub fn run() {
                         "quit" => {
                             app.exit(0);
                         }
-                        _ => {}
+                        id => {
+                            if let Some(code) = tray_language::code_from_menu_id(id) {
+                                tray_language::pick(app, code);
+                            }
+                        }
                     }
                 })
                 .build(app)?;
@@ -1930,7 +2250,7 @@ pub fn run() {
 
             let shortcut = {
                 let state = app.state::<AppState>();
-                let config = state.config.lock().unwrap();
+                let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
                 config.shortcut.clone()
             };
 
@@ -1989,6 +2309,8 @@ pub fn run() {
             // NOTE: Delayed start to avoid Bluetooth audio interference during device enumeration
             dev_log!("[KEYBOARD] Starting push-to-talk listener (delayed)...");
             let app_handle_keyboard = app.handle().clone();
+            #[cfg(debug_assertions)]
+            e2e_trigger::start_if_requested(app.handle().clone());
 
             tauri::async_runtime::spawn(async move {
                 // Delay startup to let Bluetooth audio devices stabilize
@@ -2051,6 +2373,28 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_timeout_scales_with_the_audio_and_is_finite() {
+        use std::time::Duration;
+        assert_eq!(transcription_timeout(0.0), Duration::from_secs(60));
+        assert_eq!(transcription_timeout(30.0), Duration::from_secs(180));
+        assert_eq!(transcription_timeout(f32::NAN), Duration::from_secs(60));
+        assert!(transcription_timeout(f32::INFINITY) <= Duration::from_secs(60 + 4 * 3_600));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_step_times_out_into_an_error() {
+        let r: Result<(), String> = with_deadline(
+            "Transcription",
+            std::time::Duration::from_millis(20),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(r, Err("Transcription timed out after 0s".to_string()));
+        let ok = with_deadline("x", std::time::Duration::from_secs(1), async { Ok(7) }).await;
+        assert_eq!(ok, Ok(7));
+    }
 
     #[test]
     fn recording_status_message_matches_the_activation_mode() {

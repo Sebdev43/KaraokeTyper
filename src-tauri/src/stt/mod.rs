@@ -9,6 +9,7 @@ pub mod engines;
 pub mod error;
 pub mod gpu_health;
 pub mod hybrid;
+pub mod language_guard;
 pub mod runtime;
 pub mod types;
 

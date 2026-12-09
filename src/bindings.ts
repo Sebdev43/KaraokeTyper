@@ -61,6 +61,13 @@ async hideOverlay() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Stop the dictation in progress from the overlay's cancel button, exactly as
+ * Escape does.
+ */
+async cancelDictation() : Promise<void> {
+    await TAURI_INVOKE("cancel_dictation");
+},
 async getAudioDevices() : Promise<Result<AudioDevice[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_audio_devices") };
@@ -263,6 +270,56 @@ async getGpuInfo() : Promise<Result<GpuInfo, string>> {
 }
 },
 /**
+ * The transcription history as Settings shows it.
+ */
+async getHistory() : Promise<HistoryView> {
+    return await TAURI_INVOKE("get_history");
+},
+/**
+ * Put one history entry on the clipboard.
+ */
+async copyHistoryEntry(id: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("copy_history_entry", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteHistoryEntry(id: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_history_entry", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async clearHistory() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("clear_history") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Turn the history on or off; off also erases it.
+ */
+async setHistoryEnabled(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_history_enabled", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Engine, compute device and last measured latency, for the settings footer.
+ */
+async getRuntimeStatus() : Promise<RuntimeStatus> {
+    return await TAURI_INVOKE("get_runtime_status");
+},
+/**
  * Get current GPU status (mode, failures, etc.)
  */
 async getGpuStatus() : Promise<Result<GpuStatus, string>> {
@@ -407,7 +464,13 @@ export type EngineType = "whisper" |
  * Supports 25 EU languages + RU/UK natively (language is auto-detected
  * by the model — we don't pass a hint at inference time, unlike Whisper).
  */
-"parakeet" | "sense-voice" | "moonshine"
+"parakeet" | 
+/**
+ * NVIDIA Canary (180M Flash: fr/en/de/es; 1B v2: 25 EU languages), int8 ONNX.
+ * Unlike Parakeet it does not detect the language: it is told the source
+ * language, and transcribes in it (translation is never requested).
+ */
+"canary" | "sense-voice" | "moonshine"
 export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; needs_restart: boolean }
 /**
  * GPU acceleration status
@@ -449,6 +512,15 @@ fallback_reason: string | null;
  * Current failure count
  */
 failure_count: number }
+export type HistoryEntry = { id: number; 
+/**
+ * Unix time in milliseconds (a float so it reaches TypeScript as a number).
+ */
+created_at_ms: number; text: string }
+/**
+ * What Settings shows: the switch and the entries, newest first.
+ */
+export type HistoryView = { enabled: boolean; entries: HistoryEntry[] }
 /**
  * How the running binary was installed. Used to pick the right update path.
  */
@@ -589,6 +661,27 @@ export type PasteMethod =
 /**
  * How the shortcut's press and release drive a recording.
  */
+/**
+ * What the settings footer shows: the engine that will run the next dictation,
+ * where it runs, and how long the last one took.
+ */
+export type RuntimeStatus = { 
+/**
+ * Short engine name ("Whisper", "Parakeet").
+ */
+engine: string; 
+/**
+ * Model the engine runs (the configured Whisper model, or the engine's own).
+ */
+model: string; 
+/**
+ * Whether that engine runs on the GPU.
+ */
+gpu: boolean; 
+/**
+ * Release → text typed of the last dictation, if one completed this session.
+ */
+last_latency_ms: number | null }
 export type ShortcutActivation = 
 /**
  * Hold to record, release to stop (push-to-talk).

@@ -7,7 +7,7 @@ use tauri::AppHandle;
 #[cfg(not(target_os = "linux"))]
 use crate::shortcut_activation::{KeyEvent, SharedMachine};
 #[cfg(not(target_os = "linux"))]
-use crate::shortcut_session::{feed_key, spawn_effect_executor};
+use crate::shortcut_session::{cancel_key, feed_key, spawn_effect_executor};
 #[cfg(not(target_os = "linux"))]
 use rdev::{listen, Event, EventType, Key};
 #[cfg(not(target_os = "linux"))]
@@ -61,6 +61,9 @@ async fn start_rdev_listener(app_handle: AppHandle) -> Result<(), String> {
                 }
                 _ => None,
             };
+            if matches!(event.event_type, EventType::KeyPress(Key::Escape)) {
+                cancel_key(&app_handle, &machine, &effects);
+            }
             if let Some(key_event) = key_event {
                 feed_key(&app_handle, &machine, &effects, key_event);
             }

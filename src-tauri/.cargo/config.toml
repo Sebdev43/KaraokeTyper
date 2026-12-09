@@ -1,0 +1,6 @@
+# ort-sys picks the CUDA build of ONNX Runtime from the CUDA it finds on the
+# build machine (nvcc, CUDA_HOME), so the same tag could ship CUDA 12 from one
+# runner and 13 from another. Pinned to 12: the version most NVIDIA drivers and
+# distributions install today, and the one cuDNN 9 is packaged for everywhere.
+[env]
+ORT_CUDA_VERSION = "12"

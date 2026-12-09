@@ -43,3 +43,6 @@ CLAUDE.md
 .agents/
 .impeccable/
 skills-lock.json
+
+# ONNX Runtime CUDA providers staged for the bundle (scripts/stage-ort-cuda.mjs)
+src-tauri/ort-cuda/

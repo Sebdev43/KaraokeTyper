@@ -13,21 +13,19 @@ import {
   Info,
   Keyboard,
   Languages,
-  Maximize2,
   Mic,
-  Minimize2,
   Monitor,
   RefreshCw,
   Settings,
   SpellCheck,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AppConfig,
   commands,
+  type GnomeExtensionReason,
   type OrphanedModel,
   type RuntimeStatus,
   type ShortcutActivation,
@@ -192,6 +190,7 @@ function SettingsWindow() {
   // Local UI state
   const [isCapturing, setIsCapturing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [gnomeExtReason, setGnomeExtReason] = useState<GnomeExtensionReason | null>(null);
   const [activeSection, setActiveSection] = useState("interface");
   const inputRef = useRef<HTMLInputElement>(null);
   // The shortcut in place before a capture started, restored on Escape or blur so a
@@ -416,6 +415,7 @@ function SettingsWindow() {
         setGnomeExtInstalled(result.data.installed);
         setGnomeExtEnabled(result.data.enabled);
         setIsGnomeWayland(result.data.is_gnome && result.data.is_wayland);
+        setGnomeExtReason(result.data.reason);
       } else {
         console.error("Failed to check GNOME extension:", result.error);
       }
@@ -873,6 +873,23 @@ function SettingsWindow() {
     }
   };
 
+  const handleEnableGnomeExtension = async () => {
+    setIsInstallingGnomeExt(true);
+    try {
+      const result = await commands.enableFocusedWindowExtension();
+      if (result.status === "ok") {
+        setGnomeExtEnabled(result.data.enabled);
+        setGnomeExtReason(result.data.reason);
+      } else {
+        await message(result.error, { title: t.common.error, kind: "error" });
+      }
+    } catch (error) {
+      await message(String(error), { title: t.common.error, kind: "error" });
+    } finally {
+      setIsInstallingGnomeExt(false);
+    }
+  };
+
   const handleRemoveGnomeExtension = async () => {
     const confirmed = await confirm(t.gnome.confirmRemoveBody, {
       title: t.gnome.confirmRemoveTitle,
@@ -919,23 +936,6 @@ function SettingsWindow() {
     (m) => m.engine_type === "parakeet" && m.installed,
   );
 
-  const handleMinimize = async () => {
-    await getCurrentWindow().minimize();
-  };
-
-  const handleMaximize = async () => {
-    const win = getCurrentWindow();
-    if (await win.isMaximized()) {
-      await win.unmaximize();
-    } else {
-      await win.maximize();
-    }
-  };
-
-  const handleClose = async () => {
-    await handleCancel();
-  };
-
   // Ctrl+S saves, Escape cancels, unless a capture or an open menu owns the key.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -956,46 +956,6 @@ function SettingsWindow() {
 
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-background">
-      {/* Custom Titlebar - needed for Wayland compatibility */}
-      <div
-        data-tauri-drag-region
-        className="flex-none flex items-center justify-between h-10 px-3 border-b border-border bg-muted/50 select-none"
-      >
-        <div data-tauri-drag-region className="flex items-center gap-2">
-          <Settings className="h-4 w-4 text-primary" />
-          <h1 className="text-sm font-medium">{t.window.title}</h1>
-        </div>
-        <div className="flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-muted"
-            onClick={handleMinimize}
-            aria-label={t.window.minimize}
-          >
-            <Minimize2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-muted"
-            onClick={handleMaximize}
-            aria-label={t.window.maximize}
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-destructive hover:text-destructive-foreground"
-            onClick={handleClose}
-            aria-label={t.window.closeWithoutSaving}
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      </div>
-
       {/* Sidebar + Content */}
       <div className="flex flex-1 min-h-0">
         {/* Sidebar Navigation */}
@@ -1759,6 +1719,15 @@ function SettingsWindow() {
                     </div>
 
                     <div className="flex gap-2">
+                      {gnomeExtInstalled && !gnomeExtEnabled && (
+                        <Button
+                          onClick={handleEnableGnomeExtension}
+                          disabled={isInstallingGnomeExt}
+                          size="sm"
+                        >
+                          {t.gnome.enable}
+                        </Button>
+                      )}
                       <Button
                         onClick={handleInstallGnomeExtension}
                         disabled={isInstallingGnomeExt || gnomeExtInstalled}
@@ -1784,8 +1753,8 @@ function SettingsWindow() {
                     </div>
                   </div>
 
-                  {gnomeExtInstalled && !gnomeExtEnabled && (
-                    <p className="text-sm text-destructive">{t.gnome.notEnabled}</p>
+                  {gnomeExtInstalled && !gnomeExtEnabled && gnomeExtReason && (
+                    <p className="text-sm text-destructive">{t.gnome.reasons[gnomeExtReason]}</p>
                   )}
                 </CardContent>
               </Card>

@@ -168,6 +168,13 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # ort-sys (`copy-dylibs`) links the CUDA provider libraries into
+      # examples/ and deps/ next to <profile>/build (cargo's newer build-dir
+      # layout) or <profile>/ and panics when they do not exist; same as the
+      # Windows job below.
+      - name: Prepare ort-sys dylib directories
+        run: mkdir -p src-tauri/target/release/{,build/}{examples,deps}
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -177,6 +184,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The AppImage carries ONNX Runtime's CUDA provider (tauri.linux.conf.json),
+          # which links against CUDA 12, cuBLAS and cuDNN. Those come from the
+          # user's NVIDIA install, not from the AppImage: without this list
+          # linuxdeploy fails on "Could not find dependency: libcublasLt.so.12".
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: 'libcu*;libcudnn*;libnv*'
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: --features gpu-vulkan

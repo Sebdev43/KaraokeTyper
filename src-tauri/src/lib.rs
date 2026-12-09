@@ -661,19 +661,10 @@ pub(crate) async fn do_start_recording(
         )
         .ok();
 
-    // The beep is played after the mic is live, with capture suppressed so it
-    // never reaches the transcription.
+    // Played once the mic is live, without waiting for it: the user may start
+    // speaking during the beep, and nothing recorded meanwhile is dropped.
     if let Some(vol) = feedback {
-        let capture = Arc::clone(&state.audio_capture);
-        set_capture_suppressed(&capture, true);
-        let _ = tokio::task::spawn_blocking(move || {
-            audio_feedback::play_start_sound_blocking(vol);
-            // Covers the poll interval and the resampler delay: the beep's tail is
-            // still on its way through the worker when playback returns.
-            std::thread::sleep(BEEP_TAIL_GUARD);
-            set_capture_suppressed(&capture, false);
-        })
-        .await;
+        audio_feedback::play_start_sound(vol);
     }
     Ok(())
 }
@@ -710,16 +701,6 @@ fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>
             tokio::time::sleep(MIC_LEVEL_INTERVAL).await;
         }
     });
-}
-
-/// Margin kept suppressed after the start beep ends (see `do_start_recording`).
-const BEEP_TAIL_GUARD: std::time::Duration = std::time::Duration::from_millis(60);
-
-fn set_capture_suppressed(capture: &Mutex<AudioCapture>, suppressed: bool) {
-    capture
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_suppressed(suppressed);
 }
 
 pub(crate) fn emit_idle(app_handle: &AppHandle, message: &str) {
@@ -1265,9 +1246,17 @@ pub(crate) fn flash_overlay(app: &AppHandle, state: &str, millis: u64) {
     });
 }
 
-/// A dictation reached its end: "done" (typed) or "cancelled", briefly.
+/// A dictation reached its end: "done" (typed) or "cancelled", briefly — only on an
+/// overlay still on screen. Linux hides it before pasting, and showing it again
+/// there hands it the keyboard focus on GNOME Wayland (which ignores `focusable`):
+/// the keys typed right after the dictation would land in the overlay.
 pub(crate) fn flash_overlay_outcome(app: &AppHandle, state: &str) {
-    flash_overlay(app, state, OVERLAY_FLASH_MS);
+    let visible = app
+        .get_webview_window("overlay")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if visible {
+        flash_overlay(app, state, OVERLAY_FLASH_MS);
+    }
 }
 
 /// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS`.
@@ -1790,6 +1779,7 @@ fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
         use_gpu,
         cfg!(any(feature = "gpu-vulkan", feature = "gpu-metal")),
         stt::gpu_health::is_gpu_disabled_by_failures(),
+        stt::ort_accel::cuda_active(),
     );
     let latency = state
         .last_latency_ms
@@ -2114,6 +2104,7 @@ pub fn run() {
             get_system_info,
             gnome_extension::check_focused_window_extension,
             gnome_extension::install_focused_window_extension,
+            gnome_extension::enable_focused_window_extension,
             gnome_extension::remove_focused_window_extension,
             get_autostart_enabled,
             set_autostart_enabled,
@@ -2171,6 +2162,14 @@ pub fn run() {
             // Create overlay window programmatically (like Handy)
             // Not in tauri.conf.json — gives full control over window properties
             create_overlay_window(app.handle());
+
+            // Refresh/enable the GNOME terminal-detection extension off the main
+            // thread: it shells out to gnome-extensions and gsettings.
+            #[cfg(target_os = "linux")]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || gnome_extension::maintain_on_startup(&app_handle));
+            }
 
             // Initialize STT engine at startup
             dev_log!("[STARTUP] Initializing STT engine...");

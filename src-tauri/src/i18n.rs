@@ -139,17 +139,10 @@ pub mod msg {
 
     // --- GNOME extension installer ---------------------------------------
 
-    pub fn gnome_installed_logging_out() -> &'static str {
+    pub fn gnome_installed_active() -> &'static str {
         pick(
-            "Extension installée et activée !\n\nDéconnexion en cours...",
-            "Extension installed and enabled!\n\nLogging out...",
-        )
-    }
-
-    pub fn gnome_installed_log_out_manually() -> &'static str {
-        pick(
-            "Extension installée et activée !\n\nVeuillez vous déconnecter manuellement pour activer l'extension.",
-            "Extension installed and enabled!\n\nPlease log out manually to activate it.",
+            "Extension installée et activée.",
+            "Extension installed and enabled.",
         )
     }
 
@@ -310,8 +303,7 @@ mod tests {
         let m = vec![
             msg::tray_settings().to_string(),
             msg::tray_quit().to_string(),
-            msg::gnome_installed_logging_out().to_string(),
-            msg::gnome_installed_log_out_manually().to_string(),
+            msg::gnome_installed_active().to_string(),
             msg::gnome_installed_relogin().to_string(),
             msg::update_auth_cancelled().to_string(),
             msg::update_auth_denied().to_string(),
@@ -325,7 +317,7 @@ mod tests {
             msg::not_an_orphan("whisper-base"),
             msg::file_gone("stale.gguf"),
         ];
-        assert_eq!(m.len(), 16, "a message was added without a test entry");
+        assert_eq!(m.len(), 15, "a message was added without a test entry");
         m
     }
 

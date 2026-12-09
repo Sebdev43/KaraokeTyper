@@ -269,8 +269,8 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
     .await;
     match pasted {
         Ok(()) => {
-            // Shown after the paste on every platform: the text is already in place,
-            // and the window never takes the focus.
+            // Where the overlay stayed up during the paste (not Linux): the text is
+            // already in place.
             crate::flash_overlay_outcome(app_handle, "done");
             let latency = u32::try_from(released_at.elapsed().as_millis()).unwrap_or(u32::MAX);
             state

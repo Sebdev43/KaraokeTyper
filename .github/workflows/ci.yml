@@ -88,6 +88,14 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # ort-sys (`copy-dylibs`, a default of ort that transcribe-rs keeps) links
+      # the CUDA provider libraries into the third ancestor of its OUT_DIR and its
+      # examples/ and deps/, and panics when one does not exist. With cargo's
+      # newer build-dir layout (build/ort-sys/<hash>/out) that ancestor is
+      # <profile>/build, which never has those subdirectories.
+      - name: Prepare ort-sys dylib directories
+        run: mkdir -p src-tauri/target/debug/{,build/}{examples,deps}
+
       # Formatting first: it is the cheapest failure and needs no compilation.
       - name: cargo fmt --check
         working-directory: src-tauri

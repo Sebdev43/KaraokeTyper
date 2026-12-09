@@ -5,6 +5,12 @@ All notable changes to KaraokeTyper will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Ajouté
+
+- **Parakeet et Canary sur carte NVIDIA (Linux, Windows)** : avec l'accélération GPU activée, une carte NVIDIA et CUDA 12 + cuDNN 9 installés, ces moteurs tournent en CUDA ; sinon ils restent sur le processeur, sans erreur. Le pied des réglages indique où ils tournent réellement. macOS reste sur le processeur. Les paquets Linux et Windows grossissent d'environ 50 Mo (bibliothèque CUDA d'ONNX Runtime).
+
 ## [1.10.0] - 2026-12-09
 
 ### Corrigé

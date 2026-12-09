@@ -1102,6 +1102,18 @@ mod tests {
             );
         }
 
+        /// Block until the worker has taken everything fed so far and finished that
+        /// pass (it commits the ring before processing), so a test can flip shared
+        /// flags knowing which samples saw which value.
+        fn wait_drained(&self) {
+            let deadline = Instant::now() + SLACK;
+            while self.producer.slots() < self.producer.buffer().capacity() {
+                assert!(Instant::now() < deadline, "worker did not drain the ring");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(RING_POLL_INTERVAL * 2);
+        }
+
         fn exits_within(&self, timeout: Duration) -> bool {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
@@ -1501,12 +1513,12 @@ mod tests {
         std::thread::sleep(RING_POLL_INTERVAL * 5);
         worker.feed(&[0.1; 160]);
         ready.recv_timeout(SLACK).expect("ready");
+        worker.wait_drained();
         suppress.store(true, Ordering::SeqCst);
-        std::thread::sleep(RING_POLL_INTERVAL * 5);
         worker.feed(&[0.9; 320]); // the beep
-        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        worker.wait_drained();
         suppress.store(false, Ordering::SeqCst);
-        worker.feed(&[0.2; 160]);
+        worker.feed(&[0.2; 160]); // the tail: Stop itself must collect it
         let samples = worker.stop();
         assert!(
             !samples.contains(&0.9),

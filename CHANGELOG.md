@@ -5,15 +5,29 @@ All notable changes to KaraokeTyper will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Non publié]
+## [1.10.0] - 2026-12-09
 
 ### Corrigé
 
-- **La langue dictée est enfin respectée.** Parakeet détecte la langue lui-même et n'offre aucun moyen de se la faire imposer — la fiche du modèle chez NVIDIA le dit explicitement. Sur une dictée longue, cette détection dérape en cours de phrase et rend deux langues entremêlées : une phrase dictée entièrement en français revenait en « In parallel to the recherche and tutorial in the detail ». Le choix de langue était donc accepté puis silencieusement jeté à chaque dictée partie sur Parakeet. Désormais, nommer une langue plafonne la bascule hybride à 20 secondes : les dictées courtes gardent la réponse instantanée de Parakeet, les longues passent à Whisper, à qui la langue est transmise.
+- **Plus de premiers mots perdus.** L'overlay et le bip de début attendent que le micro capte vraiment ; le bip n'est plus enregistré ; une dictée lancée pendant l'ouverture lente du micro (ALSA, Bluetooth) n'est plus perdue.
+- **Stabilité** : l'arrêt d'un enregistrement ne fige plus l'application, une erreur ponctuelle ne fait plus planter les dictées suivantes, la transcription et la frappe ont une limite de temps (fini le blocage sur « traitement »). Le micro Bluetooth reste ouvert 60 s après une dictée.
+- **Plus de texte en anglais quand on dicte en français** : si Parakeet répond dans une autre langue que celle choisie, la dictée est refaite sur Whisper avec la langue imposée ; le post-traitement Ollama a l'interdiction de traduire.
+- Sous une locale non UTF-8, la frappe s'arrêtait au premier accent.
+- Linux : la chaîne de collage passe à l'outil suivant quand l'un échoue ; le repli Maj+Inser envoyait la touche « l ».
+- Dépendances mises à jour pour les avis de sécurité RustSec (serde_json, zip, zstd, url, rustls-webpki…).
 
 ### Ajouté
 
-- **Option « Détection automatique »** dans la langue dictée. Elle existait côté moteur mais n'était pas proposée : impossible de demander la détection, et donc d'utiliser son propre seuil au-delà de 20 secondes.
+- **Moteur Canary** (NVIDIA, 180M Flash et 1B v2) : rapide comme Parakeet, mais la langue lui est imposée.
+- **Overlay refait** : visible dès l'appui, vumètre branché sur le vrai niveau du micro, états distincts (démarrage, écoute, aucun son, transcription avec le moteur, terminé, annulé, erreur), respect de « réduire les animations ».
+- **Annuler une dictée** avec Échap ou la croix de l'overlay.
+- **Erreurs visibles** dans l'overlay avec l'action à faire (modèle absent, aucun son, collage raté…), et alerte quand le micro n'envoie que du silence.
+- **Micro de secours** : si le micro choisi est absent, l'application en ouvre un autre, le signale, et revient au micro choisi dès qu'il est rebranché.
+- **Historique local** des 50 dernières dictées (copier, supprimer, désactiver).
+- Pied de la fenêtre Paramètres : moteur, modèle, GPU/CPU et dernière latence.
+- Choix de la langue dictée depuis le menu de la barre système.
+- **La langue dictée est enfin respectée.** Parakeet détecte la langue lui-même et n'offre aucun moyen de se la faire imposer — la fiche du modèle chez NVIDIA le dit explicitement. Désormais, nommer une langue plafonne la bascule hybride à 20 secondes.
+- **Option « Détection automatique »** dans la langue dictée.
 - L'écran Reconnaissance vocale explique, quand c'est le cas, pourquoi la bascule se fait plus tôt que le réglage affiché.
 
 ## [1.9.0] - 2026-10-14

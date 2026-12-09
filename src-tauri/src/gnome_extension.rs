@@ -72,12 +72,15 @@ fn is_running(info: &ExtInfo) -> bool {
 
 /// Pick the reason shown to the user when the extension is installed but not
 /// running. `info` is `None` when GNOME Shell does not know the extension at
-/// all (installed during this session on Wayland).
+/// all (installed during this session on Wayland). `files_accept_shell` is true
+/// when the installed metadata already lists the running GNOME version: an
+/// "OUT OF DATE" state is then the one GNOME computed at login, from the old files.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn reason_for(
     info: Option<&ExtInfo>,
     in_enabled_list: bool,
     user_extensions_disabled: bool,
+    files_accept_shell: bool,
 ) -> Option<GnomeExtensionReason> {
     if info.is_some_and(is_running) {
         return None;
@@ -86,6 +89,9 @@ fn reason_for(
         return Some(GnomeExtensionReason::UserExtensionsDisabled);
     }
     match info.and_then(|i| i.state.as_deref()) {
+        Some("OUT OF DATE") if files_accept_shell => {
+            return Some(GnomeExtensionReason::NeedsRelogin)
+        }
         Some("OUT OF DATE") => return Some(GnomeExtensionReason::OutOfDate),
         Some("ERROR") => return Some(GnomeExtensionReason::Error),
         _ => {}
@@ -274,7 +280,16 @@ fn current_status() -> GnomeExtensionStatus {
     let (enabled, reason) = if installed {
         let info = query_ext_info();
         let in_list = gsettings_list_contains(&gsettings_get("enabled-extensions"), EXT_UUID);
-        let reason = reason_for(info.as_ref(), in_list, user_extensions_disabled());
+        let files_accept_shell = std::fs::read_to_string(extension_path.join("metadata.json"))
+            .ok()
+            .zip(running_shell_major())
+            .is_some_and(|(meta, major)| with_shell_version(&meta, Some(&major)) == meta);
+        let reason = reason_for(
+            info.as_ref(),
+            in_list,
+            user_extensions_disabled(),
+            files_accept_shell,
+        );
         (reason.is_none(), reason)
     } else {
         (false, None)
@@ -571,7 +586,7 @@ mod pure_tests {
         for s in ["State: ACTIVE", "State: ENABLED"] {
             let info = parse_ext_info(s);
             assert!(is_running(&info), "{}", s);
-            assert_eq!(reason_for(Some(&info), false, true), None);
+            assert_eq!(reason_for(Some(&info), false, true, false), None);
         }
         assert!(!is_running(&parse_ext_info("State: INACTIVE")));
     }
@@ -580,25 +595,26 @@ mod pure_tests {
     fn reasons_are_picked_in_order() {
         let ood = parse_ext_info(INFO_48);
         assert_eq!(
-            reason_for(Some(&ood), true, true),
+            reason_for(Some(&ood), true, true, false),
             Some(GnomeExtensionReason::UserExtensionsDisabled)
         );
         assert_eq!(
-            reason_for(Some(&ood), true, false),
+            reason_for(Some(&ood), true, false, false),
             Some(GnomeExtensionReason::OutOfDate)
         );
         assert_eq!(
-            reason_for(Some(&parse_ext_info("State: ERROR")), true, false),
+            reason_for(Some(&parse_ext_info("State: ERROR")), true, false, false),
             Some(GnomeExtensionReason::Error)
         );
         // Unknown to the shell but listed: installed this session on Wayland.
         assert_eq!(
-            reason_for(None, true, false),
+            reason_for(None, true, false, false),
             Some(GnomeExtensionReason::NeedsRelogin)
         );
         assert_eq!(
             reason_for(
                 Some(&parse_ext_info("Enabled: Yes\nState: INITIALIZED")),
+                false,
                 false,
                 false
             ),
@@ -608,9 +624,15 @@ mod pure_tests {
             reason_for(
                 Some(&parse_ext_info("Enabled: No\nState: INACTIVE")),
                 false,
+                false,
                 false
             ),
             Some(GnomeExtensionReason::Disabled)
+        );
+        // New files already accept this GNOME: only the login-time state is stale.
+        assert_eq!(
+            reason_for(Some(&ood), true, false, true),
+            Some(GnomeExtensionReason::NeedsRelogin)
         );
     }
 

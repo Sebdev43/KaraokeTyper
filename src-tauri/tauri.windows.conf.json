@@ -1,0 +1,11 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/stage-ort-cuda.mjs"
+  },
+  "bundle": {
+    "resources": {
+      "ort-cuda/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "ort-cuda/onnxruntime_providers_cuda.dll": "onnxruntime_providers_cuda.dll"
+    }
+  }
+}

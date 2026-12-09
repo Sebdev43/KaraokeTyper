@@ -133,6 +133,18 @@ evdev = "0.13"
 # The overlay's GTK window, to keep X11 from focusing it on map (same version as tauri's).
 gtk = "0.18"
 
+# CUDA for the ONNX engines (Parakeet, Canary), Linux and Windows x86_64 only:
+# ONNX Runtime publishes CUDA builds for those two targets alone (macOS stays on
+# the CPU). `ort-cuda` swaps the static ONNX Runtime for its CUDA 12 build
+# (ORT_CUDA_VERSION in .cargo/config.toml) and `copy-dylibs` puts the two
+# provider libraries next to the binary in target/, where the bundle picks them
+# up (tauri.linux.conf.json / tauri.windows.conf.json). Whether CUDA is used is
+# decided at run time (stt/ort_accel.rs); a machine without an NVIDIA card or
+# without CUDA 12 + cuDNN 9 runs on the CPU.
+[target.'cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))'.dependencies]
+transcribe-rs = { version = "=0.3.11", default-features = false, features = ["onnx", "ort-cuda"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-24", "copy-dylibs"] }
+
 # jemalloc - reduces virtual memory fragmentation with many threads (Linux/macOS)
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.7"

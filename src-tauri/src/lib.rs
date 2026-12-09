@@ -1771,6 +1771,7 @@ fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
         use_gpu,
         cfg!(any(feature = "gpu-vulkan", feature = "gpu-metal")),
         stt::gpu_health::is_gpu_disabled_by_failures(),
+        stt::ort_accel::cuda_active(),
     );
     let latency = state
         .last_latency_ms

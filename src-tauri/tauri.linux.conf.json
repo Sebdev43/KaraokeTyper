@@ -1,0 +1,27 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/stage-ort-cuda.mjs"
+  },
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/bin/libonnxruntime_providers_shared.so": "ort-cuda/libonnxruntime_providers_shared.so",
+          "/usr/bin/libonnxruntime_providers_cuda.so": "ort-cuda/libonnxruntime_providers_cuda.so"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/libonnxruntime_providers_shared.so": "ort-cuda/libonnxruntime_providers_shared.so",
+          "/usr/bin/libonnxruntime_providers_cuda.so": "ort-cuda/libonnxruntime_providers_cuda.so"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/bin/libonnxruntime_providers_shared.so": "ort-cuda/libonnxruntime_providers_shared.so",
+          "/usr/bin/libonnxruntime_providers_cuda.so": "ort-cuda/libonnxruntime_providers_cuda.so"
+        }
+      }
+    }
+  }
+}

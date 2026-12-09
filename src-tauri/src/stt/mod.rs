@@ -10,6 +10,7 @@ pub mod error;
 pub mod gpu_health;
 pub mod hybrid;
 pub mod language_guard;
+pub mod ort_accel;
 pub mod runtime;
 pub mod types;
 

@@ -61,11 +61,22 @@ pub fn engine_label(engine: EngineType) -> &'static str {
     }
 }
 
-/// Whether a dictation on `engine` runs on the GPU: only Whisper has a GPU path,
-/// only in a GPU build, only when enabled and not auto-disabled after failures.
+/// Whether a dictation on `engine` runs on the GPU. Whisper: in a GPU build, when
+/// enabled and not auto-disabled after failures. Parakeet/Canary: when their last
+/// load got the CUDA provider (`onnx_cuda_active`, see `stt::ort_accel`).
 #[must_use]
-pub fn runs_on_gpu(engine: EngineType, use_gpu: bool, gpu_build: bool, gpu_disabled: bool) -> bool {
-    engine == EngineType::Whisper && use_gpu && gpu_build && !gpu_disabled
+pub fn runs_on_gpu(
+    engine: EngineType,
+    use_gpu: bool,
+    gpu_build: bool,
+    gpu_disabled: bool,
+    onnx_cuda_active: bool,
+) -> bool {
+    match engine {
+        EngineType::Whisper => use_gpu && gpu_build && !gpu_disabled,
+        EngineType::Parakeet | EngineType::Canary => use_gpu && onnx_cuda_active,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -115,10 +126,13 @@ mod tests {
 
     #[test]
     fn only_whisper_on_an_enabled_gpu_build_counts_as_gpu() {
-        assert!(runs_on_gpu(EngineType::Whisper, true, true, false));
-        assert!(!runs_on_gpu(EngineType::Whisper, false, true, false));
-        assert!(!runs_on_gpu(EngineType::Whisper, true, false, false));
-        assert!(!runs_on_gpu(EngineType::Whisper, true, true, true));
-        assert!(!runs_on_gpu(EngineType::Parakeet, true, true, false));
+        assert!(runs_on_gpu(EngineType::Whisper, true, true, false, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, false, true, false, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, true, false, false, false));
+        assert!(!runs_on_gpu(EngineType::Whisper, true, true, true, false));
+        assert!(!runs_on_gpu(EngineType::Parakeet, true, true, false, false));
+        assert!(runs_on_gpu(EngineType::Parakeet, true, false, false, true));
+        assert!(runs_on_gpu(EngineType::Canary, true, false, false, true));
+        assert!(!runs_on_gpu(EngineType::Canary, false, false, false, true));
     }
 }

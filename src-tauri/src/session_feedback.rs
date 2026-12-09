@@ -55,6 +55,7 @@ pub fn engine_label(engine: EngineType) -> &'static str {
     match engine {
         EngineType::Whisper => "Whisper",
         EngineType::Parakeet => "Parakeet",
+        EngineType::Canary => "Canary",
         EngineType::SenseVoice => "SenseVoice",
         EngineType::Moonshine => "Moonshine",
     }

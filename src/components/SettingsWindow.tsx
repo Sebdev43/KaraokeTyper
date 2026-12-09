@@ -1245,6 +1245,7 @@ function SettingsWindow() {
                     <SelectContent>
                       <SelectItem value="whisper">{t.stt.backendWhisper}</SelectItem>
                       <SelectItem value="parakeet">{t.stt.backendParakeet}</SelectItem>
+                      <SelectItem value="canary">{t.stt.backendCanary}</SelectItem>
                       <SelectItem value="sense-voice" disabled>
                         {t.stt.backendSenseVoice}
                       </SelectItem>

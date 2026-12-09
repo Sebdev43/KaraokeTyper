@@ -53,6 +53,9 @@ dirs = "7"
 # Audio capture - hound for WAV encoding
 hound = "3.5"
 
+# Zip archive reading for the CUDA runtime wheels (stt/cuda_runtime.rs)
+zip = "9"
+
 # SHA-256 for verifying model bundle integrity during download.
 sha2 = "0.11"
 hex = "0.4"

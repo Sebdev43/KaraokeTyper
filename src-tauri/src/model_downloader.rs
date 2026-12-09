@@ -28,7 +28,7 @@ const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Build the shared HTTP client for model downloads: a connect timeout plus a
 /// versioned user-agent. Per-chunk stall protection is applied at the call site.
-fn build_download_client() -> Result<reqwest::Client, String> {
+pub(crate) fn build_download_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(format!("KaraokeTyper/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
@@ -43,7 +43,7 @@ use crate::stt::EngineType;
 /// corrupt each other's extraction.
 static IN_PROGRESS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn claim_download_slot(name: &str) -> Result<(), String> {
+pub(crate) fn claim_download_slot(name: &str) -> Result<(), String> {
     let mut guard = IN_PROGRESS
         .lock()
         .map_err(|e| format!("IN_PROGRESS lock poisoned: {}", e))?;
@@ -64,7 +64,7 @@ fn release_download_slot(name: &str) {
 
 /// RAII guard releasing the in-progress download slot on drop (including on
 /// early `?`/return). Used by all download paths.
-struct DownloadSlotGuard<'a>(&'a str);
+pub(crate) struct DownloadSlotGuard<'a>(pub(crate) &'a str);
 impl Drop for DownloadSlotGuard<'_> {
     fn drop(&mut self) {
         release_download_slot(self.0);
@@ -95,8 +95,8 @@ where
 // ── Resumable, verified download ─────────────────────────────────────────────
 
 /// How a [`download_resumable`] attempt ended.
-#[derive(Debug, PartialEq)]
-enum DownloadOutcome {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadOutcome {
     Completed,
     Cancelled,
 }
@@ -370,6 +370,58 @@ const DOWNLOAD_ATTEMPTS: u32 = 3;
 /// Base delay for the backoff between attempts; doubles each time.
 const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
+/// [`download_resumable`] with the usual retries and backoff, for a file whose size
+/// and SHA-256 are pinned. The backoff stays cancellable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_with_retries(
+    client: &reqwest::Client,
+    label: &str,
+    url: &str,
+    path: &Path,
+    size: u64,
+    sha256: &str,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<DownloadOutcome, String> {
+    let mut last_error = String::new();
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        match download_resumable(
+            client,
+            label,
+            url,
+            path,
+            Some(size),
+            Some(sha256),
+            cancel,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => {
+                crate::dev_log!(
+                    "[MODEL] {} attempt {}/{} failed: {}",
+                    label,
+                    attempt,
+                    DOWNLOAD_ATTEMPTS,
+                    e
+                );
+                last_error = e;
+            }
+        }
+        if attempt < DOWNLOAD_ATTEMPTS {
+            let backoff = DOWNLOAD_RETRY_BACKOFF * 2u32.saturating_pow(attempt - 1);
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = cancel.cancelled() => return Ok(DownloadOutcome::Cancelled),
+            }
+        }
+    }
+    Err(format!(
+        "Download of {label} failed after {DOWNLOAD_ATTEMPTS} attempts: {last_error}"
+    ))
+}
+
 // ── Cancellation ─────────────────────────────────────────────────────────────
 
 /// Cancel tokens for downloads currently running, keyed by model name.
@@ -379,7 +431,7 @@ const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// resumed.
 static CANCEL_TOKENS: Mutex<Option<HashMap<String, CancellationToken>>> = Mutex::new(None);
 
-fn register_cancel_token(name: &str) -> CancellationToken {
+pub(crate) fn register_cancel_token(name: &str) -> CancellationToken {
     let token = CancellationToken::new();
     if let Ok(mut guard) = CANCEL_TOKENS.lock() {
         guard
@@ -398,7 +450,7 @@ fn unregister_cancel_token(name: &str) {
 }
 
 /// RAII: drop the token registration however the download ends.
-struct CancelTokenGuard<'a>(&'a str);
+pub(crate) struct CancelTokenGuard<'a>(pub(crate) &'a str);
 impl Drop for CancelTokenGuard<'_> {
     fn drop(&mut self) {
         unregister_cancel_token(self.0);

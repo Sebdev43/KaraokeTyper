@@ -1,35 +1,48 @@
-// Copies ONNX Runtime's CUDA provider libraries from the cargo target directory
-// into src-tauri/ort-cuda/, where tauri.linux.conf.json and
-// tauri.windows.conf.json pick them up for the bundles. Run by Tauri as
-// `beforeBundleCommand`, i.e. after the Rust build that produced them.
+// Copies ONNX Runtime's CUDA provider libraries into src-tauri/ort-cuda/, where
+// tauri.linux.conf.json and tauri.windows.conf.json pick them up for the
+// bundles. Run by Tauri as `beforeBundleCommand`, i.e. after the Rust build.
 //
-// ort-sys (`copy-dylibs`) leaves them in <target>/[<triple>/]<profile>/ as
-// symlinks into its download cache; copyFileSync follows the links, so the
-// bundle gets the real files. ONNX Runtime loads them from the directory of the
-// executable, which is why the bundles put them right next to it.
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+// ort-sys downloads the CUDA build of ONNX Runtime into its cache and records
+// that directory in its build script output (`cargo:rustc-link-search=...`);
+// the provider libraries sit there next to the static library. ONNX Runtime
+// loads them from the executable's directory, which is why the bundles put them
+// right next to it. (ort's `copy-dylibs` would do the copy into target/, but it
+// panics on a fresh target directory where `examples/` does not exist yet.)
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const windows = process.platform === "win32";
-const names = windows
-  ? ["onnxruntime_providers_shared.dll", "onnxruntime_providers_cuda.dll"]
-  : ["libonnxruntime_providers_shared.so", "libonnxruntime_providers_cuda.so"];
+const names =
+  process.platform === "win32"
+    ? ["onnxruntime_providers_shared.dll", "onnxruntime_providers_cuda.dll"]
+    : ["libonnxruntime_providers_shared.so", "libonnxruntime_providers_cuda.so"];
 
 const targetDir = resolve(root, "src-tauri", process.env.CARGO_TARGET_DIR ?? "target");
 const triple = process.env.TAURI_ENV_TARGET_TRIPLE;
 const profile = process.env.TAURI_ENV_DEBUG === "true" ? "debug" : "release";
-const candidates = [
-  triple && join(targetDir, triple, profile),
-  join(targetDir, profile),
-].filter(Boolean);
+const buildDirs = [triple && join(targetDir, triple, profile, "build"), join(targetDir, profile, "build")]
+  .filter((d) => d && existsSync(d));
 
-const from = candidates.find((dir) => names.every((n) => existsSync(join(dir, n))));
+// Most recent ort-sys build output first: an older one may point at the CPU build.
+const outputs = buildDirs
+  .flatMap((d) => readdirSync(d).filter((n) => n.startsWith("ort-sys-")).map((n) => join(d, n, "output")))
+  .filter((f) => existsSync(f))
+  .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+
+const from = outputs
+  .flatMap((f) =>
+    readFileSync(f, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("cargo:rustc-link-search=native="))
+      .map((l) => l.slice("cargo:rustc-link-search=native=".length)),
+  )
+  .find((dir) => names.every((n) => existsSync(join(dir, n))));
+
 if (!from) {
   console.error(
-    `stage-ort-cuda: ${names.join(", ")} not found in ${candidates.join(" or ")}. ` +
-      "They come from transcribe-rs/ort-cuda + ort/copy-dylibs (src-tauri/Cargo.toml).",
+    `stage-ort-cuda: ${names.join(", ")} not found through ${outputs.length} ort-sys build output(s) ` +
+      `under ${buildDirs.join(", ") || targetDir}. They come with transcribe-rs/ort-cuda (src-tauri/Cargo.toml).`,
   );
   process.exit(1);
 }

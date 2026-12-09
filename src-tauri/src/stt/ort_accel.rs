@@ -163,9 +163,10 @@ mod tests {
     }
 
     /// Loads the real provider: on a machine without CUDA it must return an
-    /// error, not abort. `cargo test -- --ignored cuda_probe` to run it.
+    /// error, not abort. Needs the provider libraries copied next to the test
+    /// binary (target/debug/deps); `cargo test -- --ignored cuda_probe`.
     #[test]
-    #[ignore = "loads the CUDA provider library from target/"]
+    #[ignore = "needs the CUDA provider libraries next to the test binary"]
     fn cuda_probe_reports_instead_of_aborting() {
         eprintln!("cuda probe: {:?}", cuda_probe());
     }

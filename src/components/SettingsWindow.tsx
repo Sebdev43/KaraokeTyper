@@ -25,6 +25,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AppConfig,
   commands,
+  type DownloadProgress,
   type GnomeExtensionReason,
   type OnnxAccelStatus,
   type OrphanedModel,
@@ -58,15 +59,6 @@ import { useSettingsStore, useSystemStore } from "@/stores";
 // Read at call time: the OS setting can change while the window stays open.
 const prefersReducedMotion = () =>
   typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-// Event type for model download progress (not in generated bindings)
-interface DownloadProgress {
-  model: string;
-  downloaded_mb: number;
-  total_mb: number;
-  percent: number;
-  status: string;
-}
 
 /** Bounds and default of the hold-or-toggle threshold, mirrored by the backend clamp. */
 const HOLD_THRESHOLD = { min: 100, max: 1000, step: 50, default: 300 } as const;
@@ -463,7 +455,12 @@ function SettingsWindow() {
   // the Performance card describes whichever engine is active.
   const onnxEngine = sttBackend === "parakeet" || sttBackend === "canary";
   const [onnxAccel, setOnnxAccel] = useState<OnnxAccelStatus | null>(null);
+  // CUDA 12 / cuDNN 9 runtime download (started by the backend when it is missing).
+  const [cudaRuntime, setCudaRuntime] = useState<DownloadProgress | null>(null);
+  const [cudaRuntimeError, setCudaRuntimeError] = useState<string | null>(null);
+  const [onnxAccelEpoch, setOnnxAccelEpoch] = useState(0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: onnxAccelEpoch only forces a re-read after the runtime download
   useEffect(() => {
     if (!onnxEngine) return;
     let cancelled = false;
@@ -477,7 +474,31 @@ function SettingsWindow() {
     return () => {
       cancelled = true;
     };
-  }, [onnxEngine, useGpuAcceleration]);
+  }, [onnxEngine, useGpuAcceleration, onnxAccelEpoch]);
+
+  useEffect(() => {
+    if (!onnxEngine) return;
+    void commands.getCudaRuntimeProgress().then((progress) => {
+      if (progress) setCudaRuntime(progress);
+    });
+    const unlisten = listen<DownloadProgress>("cuda-runtime-progress", (event) => {
+      setCudaRuntime(event.payload);
+      if (event.payload.status === "complete") setOnnxAccelEpoch((n) => n + 1);
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [onnxEngine]);
+
+  const cudaRuntimeRunning =
+    cudaRuntime?.status === "starting" || cudaRuntime?.status === "downloading";
+
+  const startCudaRuntimeDownload = async () => {
+    setCudaRuntimeError(null);
+    const result = await commands.installCudaRuntime();
+    if (result.status === "ok") setOnnxAccel(result.data);
+    else setCudaRuntimeError(result.error);
+  };
 
   // Whisper needs a Vulkan/Metal GPU that has not been auto-disabled; the ONNX engines
   // need a CUDA build and an NVIDIA card (the switch stays usable when the provider
@@ -1492,6 +1513,46 @@ function SettingsWindow() {
                     </Badge>
                   </div>
                 )}
+                {/* CUDA runtime download: shown while the libraries are missing */}
+                {onnxEngine &&
+                  (onnxAccel?.fallback === "runtime_missing" || cudaRuntimeRunning) && (
+                    <div className="space-y-2 p-2 rounded-md bg-muted/50 border border-border">
+                      <p className="text-sm text-muted-foreground" aria-live="polite">
+                        {cudaRuntimeRunning && cudaRuntime
+                          ? t.performance.cudaRuntime.downloading(
+                              cudaRuntime.downloaded_mb,
+                              cudaRuntime.total_mb,
+                            )
+                          : cudaRuntime?.status === "cancelled"
+                            ? t.performance.cudaRuntime.cancelled
+                            : cudaRuntimeError || cudaRuntime?.status === "error"
+                              ? t.performance.cudaRuntime.failed(cudaRuntimeError)
+                              : t.performance.cudaRuntime.pending(
+                                  onnxAccel?.runtime_download_mb ?? 0,
+                                )}
+                      </p>
+                      {cudaRuntimeRunning && cudaRuntime && (
+                        <Progress
+                          value={cudaRuntime.percent}
+                          className="h-2"
+                          aria-label={t.performance.cudaRuntime.progressLabel}
+                        />
+                      )}
+                      {cudaRuntimeRunning ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void commands.cancelModelDownload("cuda-runtime")}
+                        >
+                          {t.performance.cudaRuntime.cancel}
+                        </Button>
+                      ) : (
+                        <Button size="sm" variant="outline" onClick={startCudaRuntimeDownload}>
+                          {t.performance.cudaRuntime.download(onnxAccel?.runtime_download_mb ?? 0)}
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 {!onnxEngine && gpuStatus && (
                   <div className="flex items-center justify-between">
                     <div className="space-y-1">

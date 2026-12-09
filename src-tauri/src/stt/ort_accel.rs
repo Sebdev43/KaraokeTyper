@@ -5,13 +5,13 @@
 //! The CUDA build of ONNX Runtime only exists for Linux and Windows on x86_64
 //! (Cargo.toml enables `transcribe-rs/ort-cuda` for those targets alone), so
 //! macOS and other targets always run on the CPU. The provider library and its
-//! CUDA 12 / cuDNN 9 dependencies come from the user's machine at run time; when
-//! any of them is missing the probe below fails and the engine runs on the CPU,
-//! without an error shown to the user.
+//! CUDA 12 / cuDNN 9 dependencies come from the user's machine when installed
+//! there, otherwise from the copy the app downloads itself (`cuda_runtime`). Until
+//! one of them loads, the engine runs on the CPU.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use transcribe_rs::{set_ort_accelerator, OrtAccelerator};
 
@@ -42,7 +42,10 @@ pub enum OrtFallback {
     GpuOff,
     /// No NVIDIA card (or no driver) was found.
     NoNvidia,
-    /// The CUDA provider failed to load (CUDA 12 / cuDNN 9 missing, ...).
+    /// The CUDA 12 / cuDNN 9 libraries the provider links against are not on this
+    /// machine (listed); the app can download them.
+    RuntimeMissing(Vec<String>),
+    /// The CUDA provider failed to load for another reason.
     ProviderUnavailable(String),
 }
 
@@ -52,6 +55,7 @@ impl OrtFallback {
             Self::NoCudaBuild => "no CUDA build for this platform".to_string(),
             Self::GpuOff => "GPU acceleration off".to_string(),
             Self::NoNvidia => "no NVIDIA GPU detected".to_string(),
+            Self::RuntimeMissing(libs) => format!("CUDA runtime missing: {}", libs.join(", ")),
             Self::ProviderUnavailable(e) => format!("CUDA provider unavailable: {e}"),
         }
     }
@@ -64,7 +68,7 @@ pub fn assess(
     cuda_build: bool,
     use_gpu: bool,
     nvidia_present: bool,
-    probe: impl FnOnce() -> Result<(), String>,
+    probe: impl FnOnce() -> Result<(), OrtFallback>,
 ) -> Result<(), OrtFallback> {
     if !cuda_build {
         Err(OrtFallback::NoCudaBuild)
@@ -73,7 +77,7 @@ pub fn assess(
     } else if !nvidia_present {
         Err(OrtFallback::NoNvidia)
     } else {
-        probe().map_err(OrtFallback::ProviderUnavailable)
+        probe()
     }
 }
 
@@ -134,13 +138,54 @@ fn lists_a_gpu(nvidia_smi_l: &[u8]) -> bool {
         .any(|l| l.trim_start().starts_with("GPU "))
 }
 
+/// Why a failed provider load failed: the libraries are missing and not yet
+/// downloaded (`missing` non-empty, nothing installed) or something else.
+pub fn classify_failure(
+    error: String,
+    runtime_installed: bool,
+    missing: Vec<String>,
+) -> OrtFallback {
+    if !runtime_installed && !missing.is_empty() {
+        OrtFallback::RuntimeMissing(missing)
+    } else {
+        OrtFallback::ProviderUnavailable(error)
+    }
+}
+
+/// Last probe outcome; cleared by [`reprobe`] once the runtime is installed.
+static PROBE: Mutex<Option<Result<(), OrtFallback>>> = Mutex::new(None);
+
 /// Register the CUDA provider on a throwaway session builder: this loads
 /// `onnxruntime_providers_cuda` and, through it, the CUDA runtime, cuBLAS and
-/// cuDNN, and fails if any is missing. Cached, as a failed load does not heal
-/// without restarting the app.
-fn cuda_probe() -> Result<(), String> {
-    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
-    PROBE.get_or_init(register_cuda).clone()
+/// cuDNN, and fails if any is missing. The downloaded runtime, when there is one,
+/// is loaded first. Cached until [`reprobe`].
+fn cuda_probe() -> Result<(), OrtFallback> {
+    let mut cached = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    cached.get_or_insert_with(run_probe).clone()
+}
+
+/// The system's libraries first; the downloaded copy only when they do not load.
+fn run_probe() -> Result<(), OrtFallback> {
+    use super::cuda_runtime;
+    let Err(first) = register_cuda() else {
+        return Ok(());
+    };
+    match cuda_runtime::preload_installed() {
+        Ok(true) => register_cuda().map_err(OrtFallback::ProviderUnavailable),
+        Ok(false) => Err(classify_failure(
+            first,
+            false,
+            cuda_runtime::missing_on_system(),
+        )),
+        Err(e) => Err(OrtFallback::ProviderUnavailable(e)),
+    }
+}
+
+/// Forget the cached probe, so the next status/select tries the provider again
+/// (after the runtime was downloaded). ONNX Runtime does not cache a failed
+/// provider library load, so a retry in the same process can succeed.
+pub fn reprobe() {
+    *PROBE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(all(
@@ -171,7 +216,9 @@ mod tests {
     fn cuda_only_when_every_condition_holds() {
         assert_eq!(assess(true, true, true, || Ok(())), Ok(()));
         assert_eq!(
-            assess(true, true, true, || Err("no cudnn".to_string())),
+            assess(true, true, true, || Err(OrtFallback::ProviderUnavailable(
+                "no cudnn".to_string()
+            ))),
             Err(OrtFallback::ProviderUnavailable("no cudnn".to_string()))
         );
         assert_eq!(
@@ -200,6 +247,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_libraries_ask_for_a_download_only_once() {
+        let libs = vec!["libcudnn.so.9".to_string()];
+        assert_eq!(
+            classify_failure("dlopen".into(), false, libs.clone()),
+            OrtFallback::RuntimeMissing(libs.clone())
+        );
+        // Already downloaded and still failing: not a download problem.
+        assert_eq!(
+            classify_failure("dlopen".into(), true, libs),
+            OrtFallback::ProviderUnavailable("dlopen".into())
+        );
+        // Every library loads but the provider does not: nothing to download.
+        assert_eq!(
+            classify_failure("bad driver".into(), false, vec![]),
+            OrtFallback::ProviderUnavailable("bad driver".into())
+        );
+    }
+
+    #[test]
     fn nvidia_smi_listing_is_recognised() {
         assert!(lists_a_gpu(
             b"GPU 0: NVIDIA GeForce RTX 3060 (UUID: GPU-abc)\n"
@@ -217,6 +283,32 @@ mod tests {
     #[ignore = "needs the CUDA provider libraries next to the test binary"]
     fn cuda_probe_reports_instead_of_aborting() {
         eprintln!("cuda probe: {:?}", cuda_probe());
+    }
+
+    /// The reported failure and its cure, without a GPU: the provider first fails
+    /// on the missing CUDA libraries, then, once the downloaded ones are preloaded,
+    /// no longer fails on a missing library. Needs the provider libraries next to
+    /// the test binary and `KT_CUDA_TEST_DIR/lib` filled by
+    /// `cuda_runtime::tests::real_runtime_downloads_and_loads`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "needs the provider libraries and a downloaded CUDA runtime"]
+    fn provider_finds_the_preloaded_runtime() {
+        let before = register_cuda();
+        eprintln!("before preload: {before:?}");
+        assert!(before
+            .as_ref()
+            .is_err_and(|e| e.contains("cannot open shared object file")));
+
+        let dir = std::path::PathBuf::from(std::env::var("KT_CUDA_TEST_DIR").unwrap()).join("lib");
+        super::super::cuda_runtime::preload(
+            super::super::cuda_runtime::LINUX_X64.preload_order,
+            &dir,
+        )
+        .unwrap();
+        let after = register_cuda();
+        eprintln!("after preload: {after:?}");
+        assert!(!after.is_err_and(|e| e.contains("cannot open shared object file")));
     }
 
     #[test]

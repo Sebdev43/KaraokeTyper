@@ -269,6 +269,15 @@ impl EngineSlots {
         Ok(())
     }
 
+    /// Drop the fast-lane engine once no inference holds it, so the next
+    /// [`Self::sync_fast_lane`] loads it again (on the provider chosen now).
+    ///
+    /// Blocking: call from `spawn_blocking`.
+    pub fn release_fast_lane(&self) {
+        let _inference = lock(&INFERENCE_GUARD);
+        lock(&self.fast).take();
+    }
+
     /// Drop every loaded engine. True when something was actually unloaded.
     pub fn unload_all(&self) -> bool {
         let primary = lock(&self.primary).take().is_some();

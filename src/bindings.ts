@@ -352,6 +352,25 @@ async getOnnxAccelStatus(useGpu: boolean) : Promise<Result<OnnxAccelStatus, stri
 }
 },
 /**
+ * Download the CUDA 12 / cuDNN 9 runtime now (the Performance card's button), then
+ * reload the engine on the GPU. Progress arrives as `cuda-runtime-progress`;
+ * `cancel_model_download("cuda-runtime")` stops it.
+ */
+async installCudaRuntime() : Promise<Result<OnnxAccelStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("install_cuda_runtime") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Last progress of the CUDA runtime download, if one ran in this session.
+ */
+async getCudaRuntimeProgress() : Promise<DownloadProgress | null> {
+    return await TAURI_INVOKE("get_cuda_runtime_progress");
+},
+/**
  * Reset GPU failure counter (allows retrying GPU after fixes)
  */
 async resetGpuFailureCount() : Promise<Result<string, string>> {
@@ -479,6 +498,7 @@ export type AudioDevice = { name: string; raw_name: string; index: number }
 /**
  * Self-hosted STT backends. No cloud APIs.
  */
+export type DownloadProgress = { model: string; downloaded_mb: number; total_mb: number; percent: number; status: string }
 export type EngineType = "whisper" | 
 /**
  * NVIDIA Parakeet-TDT-0.6B v3, int8 ONNX quantization.
@@ -691,7 +711,15 @@ fallback: OnnxFallbackReason | null;
 /**
  * Loader error behind `ProviderUnavailable` (missing CUDA 12 / cuDNN 9 library, ...).
  */
-detail: string | null }
+detail: string | null;
+/**
+ * Libraries behind `RuntimeMissing`.
+ */
+missing_libs: string[];
+/**
+ * Size of the CUDA runtime download, in MB, when `RuntimeMissing`.
+ */
+runtime_download_mb: number | null }
 /**
  * Why the ONNX engines (Parakeet, Canary) run on the CPU rather than CUDA.
  */
@@ -708,6 +736,11 @@ export type OnnxFallbackReason =
  * No NVIDIA GPU or driver found.
  */
 "no_nvidia" |
+/**
+ * CUDA 12 / cuDNN 9 are not on this machine; the app downloads them
+ * (`missing_libs`, `runtime_download_mb`).
+ */
+"runtime_missing" |
 /**
  * The CUDA provider failed to load; see `detail`.
  */

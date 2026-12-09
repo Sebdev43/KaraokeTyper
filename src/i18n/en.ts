@@ -4,6 +4,10 @@ import type { Dict } from "./fr";
  * English catalogue. Typed as `Dict`, so TypeScript refuses a missing key, an
  * extra one, or a function whose parameters drifted from the French original.
  */
+/** Size in MB for display: "850 MB", "1.6 GB". */
+const formatSize = (mb: number) =>
+  mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+
 export const en: Dict = {
   common: {
     cancel: "Cancel",
@@ -135,9 +139,23 @@ export const en: Dict = {
       no_cuda_build: () => "No CUDA on this platform: Parakeet and Canary run on the CPU.",
       gpu_off: () => "GPU acceleration is off: Parakeet and Canary run on the CPU.",
       no_nvidia: () => "No NVIDIA GPU detected: Parakeet and Canary run on the CPU.",
+      runtime_missing: () =>
+        "NVIDIA's CUDA libraries are not installed: the app downloads them, Parakeet and Canary run on the CPU meanwhile.",
       provider_unavailable: (detail: string | null) =>
         "CUDA unavailable (CUDA 12 and cuDNN 9 not found?): Parakeet and Canary run on the CPU." +
         (detail ? ` Detail: ${detail}` : ""),
+    },
+    cudaRuntime: {
+      pending: (mb: number) =>
+        `NVIDIA CUDA 12 and cuDNN 9 libraries (${formatSize(mb)}) are needed for the GPU. The download starts automatically.`,
+      downloading: (done: number, total: number) =>
+        `Downloading NVIDIA CUDA libraries: ${formatSize(done)} of ${formatSize(total)}. The GPU takes over when it is done, no restart needed.`,
+      failed: (error: string | null) =>
+        `The CUDA libraries could not be downloaded${error ? ` (${error})` : ""}. Parakeet and Canary stay on the CPU.`,
+      cancelled: "Download cancelled. Parakeet and Canary stay on the CPU.",
+      download: (mb: number) => `Download (${formatSize(mb)})`,
+      cancel: "Cancel",
+      progressLabel: "CUDA libraries download",
     },
     cpuMode: "CPU mode",
     gpuDisabledAfter: (count: number) => `GPU disabled after ${count} failures`,

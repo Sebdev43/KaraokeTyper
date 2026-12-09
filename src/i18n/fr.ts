@@ -1,3 +1,7 @@
+/** Taille en Mo pour l'affichage : « 850 Mo », « 1,6 Go ». */
+const formatSize = (mb: number) =>
+  mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(".", ",")} Go` : `${Math.round(mb)} Mo`;
+
 /**
  * French catalogue — the reference. `en.ts` is typed against it, so a key added
  * here without a translation there is a build error rather than a French
@@ -140,9 +144,23 @@ export const fr = {
         "Pas de CUDA sur cette plateforme : Parakeet et Canary tournent sur CPU.",
       gpu_off: () => "Accélération GPU désactivée : Parakeet et Canary tournent sur CPU.",
       no_nvidia: () => "Aucune carte NVIDIA détectée : Parakeet et Canary tournent sur CPU.",
+      runtime_missing: () =>
+        "Bibliothèques CUDA de NVIDIA absentes : l'application les télécharge, Parakeet et Canary tournent sur CPU en attendant.",
       provider_unavailable: (detail: string | null) =>
         "CUDA indisponible (CUDA 12 et cuDNN 9 introuvables ?) : Parakeet et Canary tournent sur CPU." +
         (detail ? ` Détail : ${detail}` : ""),
+    },
+    cudaRuntime: {
+      pending: (mb: number) =>
+        `Les bibliothèques NVIDIA CUDA 12 et cuDNN 9 (${formatSize(mb)}) sont nécessaires pour le GPU. Le téléchargement démarre tout seul.`,
+      downloading: (done: number, total: number) =>
+        `Téléchargement des bibliothèques NVIDIA CUDA : ${formatSize(done)} sur ${formatSize(total)}. Le GPU prend le relais à la fin, sans redémarrer.`,
+      failed: (error: string | null) =>
+        `Les bibliothèques CUDA n'ont pas pu être téléchargées${error ? ` (${error})` : ""}. Parakeet et Canary restent sur CPU.`,
+      cancelled: "Téléchargement annulé. Parakeet et Canary restent sur CPU.",
+      download: (mb: number) => `Télécharger (${formatSize(mb)})`,
+      cancel: "Annuler",
+      progressLabel: "Téléchargement des bibliothèques CUDA",
     },
     cpuMode: "Mode CPU",
     gpuDisabledAfter: (count: number) => `GPU désactivé après ${count} échecs`,

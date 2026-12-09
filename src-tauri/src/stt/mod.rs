@@ -5,6 +5,7 @@
 // without touching the core module.
 #![allow(dead_code, unused_imports)]
 
+pub mod cuda_runtime;
 pub mod engines;
 pub mod error;
 pub mod gpu_health;

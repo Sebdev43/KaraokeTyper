@@ -135,6 +135,9 @@ pub enum OnnxFallbackReason {
     GpuOff,
     /// No NVIDIA GPU or driver found.
     NoNvidia,
+    /// CUDA 12 / cuDNN 9 are not on this machine; the app downloads them
+    /// (`missing_libs`, `runtime_download_mb`).
+    RuntimeMissing,
     /// The CUDA provider failed to load; see `detail`.
     ProviderUnavailable,
 }
@@ -148,24 +151,40 @@ pub struct OnnxAccelStatus {
     pub fallback: Option<OnnxFallbackReason>,
     /// Loader error behind `ProviderUnavailable` (missing CUDA 12 / cuDNN 9 library, ...).
     pub detail: Option<String>,
+    /// Libraries behind `RuntimeMissing`.
+    pub missing_libs: Vec<String>,
+    /// Size of the CUDA runtime download, in MB, when `RuntimeMissing`.
+    pub runtime_download_mb: Option<u32>,
 }
 
 impl From<Result<(), stt::ort_accel::OrtFallback>> for OnnxAccelStatus {
     fn from(outcome: Result<(), stt::ort_accel::OrtFallback>) -> Self {
         use stt::ort_accel::OrtFallback;
+        let mut missing_libs = Vec::new();
         let (fallback, detail) = match outcome {
             Ok(()) => (None, None),
             Err(OrtFallback::NoCudaBuild) => (Some(OnnxFallbackReason::NoCudaBuild), None),
             Err(OrtFallback::GpuOff) => (Some(OnnxFallbackReason::GpuOff), None),
             Err(OrtFallback::NoNvidia) => (Some(OnnxFallbackReason::NoNvidia), None),
+            Err(OrtFallback::RuntimeMissing(libs)) => {
+                missing_libs = libs;
+                (Some(OnnxFallbackReason::RuntimeMissing), None)
+            }
             Err(OrtFallback::ProviderUnavailable(e)) => {
                 (Some(OnnxFallbackReason::ProviderUnavailable), Some(e))
             }
+        };
+        let runtime_download_mb = if missing_libs.is_empty() {
+            None
+        } else {
+            stt::cuda_runtime::manifest().map(|m| m.download_mb())
         };
         Self {
             cuda: fallback.is_none(),
             fallback,
             detail,
+            missing_libs,
+            runtime_download_mb,
         }
     }
 }
@@ -1479,6 +1498,7 @@ async fn save_settings(
             new_config.language
         );
         let _ = reload_primary_engine(&state.engines, new_config.clone()).await;
+        spawn_cuda_runtime_auto_install(app_handle.clone());
     }
 
     // After the reload so the warm-up is not skipped behind the inference guard.
@@ -1885,6 +1905,163 @@ async fn get_onnx_accel_status(use_gpu: bool) -> Result<OnnxAccelStatus, String>
         .map_err(|e| e.to_string())
 }
 
+/// Name the CUDA runtime download is registered under, for `cancel_model_download`.
+const CUDA_RUNTIME_DOWNLOAD: &str = "cuda-runtime";
+
+/// Set when the user cancelled the CUDA runtime download: no automatic restart in
+/// this session (the Performance card still offers it).
+static CUDA_RUNTIME_DECLINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Last progress of the CUDA runtime download, so a settings window opened
+/// mid-download shows it at once.
+static CUDA_RUNTIME_PROGRESS: Mutex<Option<model_downloader::DownloadProgress>> = Mutex::new(None);
+
+fn emit_cuda_runtime_progress(app: &AppHandle, progress: model_downloader::DownloadProgress) {
+    *CUDA_RUNTIME_PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(progress.clone());
+    let _ = app.emit("cuda-runtime-progress", progress);
+}
+
+/// Start the CUDA runtime download in the background when Parakeet/Canary is the
+/// engine, GPU acceleration is on, an NVIDIA card is there and the CUDA provider
+/// fails only for want of the CUDA 12 / cuDNN 9 libraries. Never blocks: the
+/// engine keeps running on the CPU meanwhile.
+fn spawn_cuda_runtime_auto_install(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let (backend, use_gpu) = {
+            let state = app.state::<AppState>();
+            let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.stt_backend, cfg.use_gpu)
+        };
+        if !matches!(backend, stt::EngineType::Parakeet | stt::EngineType::Canary)
+            || CUDA_RUNTIME_DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let status =
+            tauri::async_runtime::spawn_blocking(move || stt::ort_accel::status(use_gpu)).await;
+        if let Ok(Err(stt::ort_accel::OrtFallback::RuntimeMissing(libs))) = status {
+            dev_log!(
+                "[STT/ONNX] CUDA runtime missing ({}) — downloading it",
+                libs.join(", ")
+            );
+            if let Err(e) = install_cuda_runtime_inner(&app).await {
+                dev_log!("[STT/ONNX] ⚠️ CUDA runtime download stopped: {}", e);
+            }
+        }
+    });
+}
+
+/// Download and load the CUDA runtime, then reload the engine on the GPU.
+async fn install_cuda_runtime_inner(app: &AppHandle) -> Result<OnnxAccelStatus, String> {
+    if model_downloader::claim_download_slot(CUDA_RUNTIME_DOWNLOAD).is_err() {
+        // Already running (started automatically): its progress events tell the rest.
+        let use_gpu = app
+            .state::<AppState>()
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .use_gpu;
+        return tauri::async_runtime::spawn_blocking(move || {
+            stt::ort_accel::status(use_gpu).into()
+        })
+        .await
+        .map_err(|e| e.to_string());
+    }
+    let _slot = model_downloader::DownloadSlotGuard(CUDA_RUNTIME_DOWNLOAD);
+    let cancel = model_downloader::register_cancel_token(CUDA_RUNTIME_DOWNLOAD);
+    let _cancel_guard = model_downloader::CancelTokenGuard(CUDA_RUNTIME_DOWNLOAD);
+    CUDA_RUNTIME_DECLINED.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let total_mb = stt::cuda_runtime::manifest()
+        .map(|m| m.download_bytes() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    let progress = |downloaded_mb: f64, status: &str| model_downloader::DownloadProgress {
+        model: CUDA_RUNTIME_DOWNLOAD.to_string(),
+        downloaded_mb,
+        total_mb,
+        percent: if total_mb > 0.0 {
+            (downloaded_mb / total_mb * 100.0).min(100.0)
+        } else {
+            0.0
+        },
+        status: status.to_string(),
+    };
+    emit_cuda_runtime_progress(app, progress(0.0, "starting"));
+
+    let mut last_percent = -1i64;
+    let outcome = stt::cuda_runtime::install(&cancel, |done, _total| {
+        let p = progress(done as f64 / (1024.0 * 1024.0), "downloading");
+        // One event per whole percent: chunks arrive far more often than that.
+        if p.percent as i64 != last_percent {
+            last_percent = p.percent as i64;
+            emit_cuda_runtime_progress(app, p);
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(stt::cuda_runtime::InstallOutcome::Installed) => {}
+        Ok(stt::cuda_runtime::InstallOutcome::Cancelled) => {
+            CUDA_RUNTIME_DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+            emit_cuda_runtime_progress(app, progress(0.0, "cancelled"));
+            return Err(i18n::msg::download_cancelled(CUDA_RUNTIME_DOWNLOAD));
+        }
+        Err(e) => {
+            emit_cuda_runtime_progress(app, progress(0.0, "error"));
+            return Err(e);
+        }
+    }
+
+    stt::ort_accel::reprobe();
+    let state = app.state::<AppState>();
+    let config = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let use_gpu = config.use_gpu;
+    let status = tauri::async_runtime::spawn_blocking(move || stt::ort_accel::status(use_gpu))
+        .await
+        .map_err(|e| e.to_string())?;
+    if status.is_ok()
+        && matches!(
+            config.stt_backend,
+            stt::EngineType::Parakeet | stt::EngineType::Canary
+        )
+    {
+        dev_log!("[STT/ONNX] CUDA runtime ready — reloading the engine on the GPU");
+        // The fast lane may hold a CPU Parakeet too; drop it so it reloads on CUDA.
+        let engines = state.engines.clone();
+        let _ = tokio::task::spawn_blocking(move || engines.release_fast_lane()).await;
+        reload_primary_engine(&state.engines, config).await;
+        state.engines.sync_fast_lane(&state.config);
+    }
+    emit_cuda_runtime_progress(app, progress(total_mb, "complete"));
+    Ok(status.into())
+}
+
+/// Download the CUDA 12 / cuDNN 9 runtime now (the Performance card's button), then
+/// reload the engine on the GPU. Progress arrives as `cuda-runtime-progress`;
+/// `cancel_model_download("cuda-runtime")` stops it.
+#[tauri::command]
+#[specta::specta]
+async fn install_cuda_runtime(app_handle: AppHandle) -> Result<OnnxAccelStatus, String> {
+    install_cuda_runtime_inner(&app_handle).await
+}
+
+/// Last progress of the CUDA runtime download, if one ran in this session.
+#[tauri::command]
+#[specta::specta]
+fn get_cuda_runtime_progress() -> Option<model_downloader::DownloadProgress> {
+    CUDA_RUNTIME_PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Reset GPU failure counter (allows retrying GPU after fixes)
 #[tauri::command]
 #[specta::specta]
@@ -2171,6 +2348,8 @@ pub fn run() {
             get_gpu_info,
             get_gpu_status,
             get_onnx_accel_status,
+            install_cuda_runtime,
+            get_cuda_runtime_progress,
             get_runtime_status,
             get_history,
             copy_history_entry,
@@ -2234,7 +2413,10 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
                 match init_stt(app_handle.clone(), state).await {
-                    Ok(_) => dev_log!("[STARTUP] ✅ STT engine initialized successfully"),
+                    Ok(_) => {
+                        dev_log!("[STARTUP] ✅ STT engine initialized successfully");
+                        spawn_cuda_runtime_auto_install(app_handle.clone());
+                    }
                     Err(e) => {
                         dev_log!("[STARTUP] ⚠️  STT initialization skipped: {}", e);
                         dev_log!("[STARTUP] Open Settings to configure STT backend");

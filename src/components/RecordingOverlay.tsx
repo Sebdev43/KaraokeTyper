@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { initUiLanguage, useT } from "@/i18n";
 
 type OverlayState = "idle" | "recording" | "processing";
@@ -8,6 +8,16 @@ type OverlayState = "idle" | "recording" | "processing";
 // describe the same animation: the `transition: opacity` in src/styles/overlay.css,
 // and the delay before `window.hide()` in hide_overlay_animated (src-tauri/src/lib.rs).
 const FADE_OUT_MS = 300;
+
+// Level (0..1, from the backend's dB meter) above which the mic counts as hearing
+// something, and how long it may stay below before the overlay says so.
+const SOUND_LEVEL = 0.08;
+const SILENCE_HINT_MS = 1500;
+
+// Relative height of each meter bar: the middle one reacts the most.
+const BAR_GAIN = [0.55, 0.8, 1, 0.8, 0.55] as const;
+const BAR_MIN_PX = 4;
+const BAR_MAX_PX = 18;
 
 function RecordingOverlay() {
   const t = useT();
@@ -18,6 +28,10 @@ function RecordingOverlay() {
   // an `infinite` keyframe. Rendering the content only while it can actually be seen
   // is what stops those animations from burning CPU in the background from boot.
   const [showContent, setShowContent] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [silent, setSilent] = useState(false);
+  // When the mic last heard something (or the recording started).
+  const lastSoundAt = useRef(0);
 
   // The overlay is its own webview: it has to read the interface language and
   // follow later changes on its own.
@@ -42,6 +56,11 @@ function RecordingOverlay() {
       // Force repaint on state change to clear WebKitGTK transparent buffer
       const unlistenShow = await listen<string>("show-overlay", (event) => {
         const newState = event.payload as OverlayState;
+        if (newState === "recording") {
+          lastSoundAt.current = performance.now();
+          setLevel(0);
+          setSilent(false);
+        }
         setState((prev) => {
           if (prev !== newState && prev !== "idle") {
             // Briefly hide to force WebKitGTK to clear the old frame
@@ -64,6 +83,15 @@ function RecordingOverlay() {
         setIsVisible(false);
       });
       unlisteners.push(unlistenHide);
+
+      const unlistenLevel = await listen<number>("mic-level", (event) => {
+        const value = Math.min(Math.max(event.payload, 0), 1);
+        const now = performance.now();
+        if (value >= SOUND_LEVEL) lastSoundAt.current = now;
+        setLevel(value);
+        setSilent(now - lastSoundAt.current > SILENCE_HINT_MS);
+      });
+      unlisteners.push(unlistenLevel);
     };
 
     setupListeners();
@@ -107,26 +135,19 @@ function RecordingOverlay() {
           {state === "recording" && (
             <>
               <div className="dot dot-red dot-pulse" />
-              <div className="bars-container">
-                <div className="bar bar-red overlay-soundwave" style={{ animationDelay: "0s" }} />
-                <div
-                  className="bar bar-red overlay-soundwave"
-                  style={{ animationDelay: "0.12s" }}
-                />
-                <div
-                  className="bar bar-red overlay-soundwave"
-                  style={{ animationDelay: "0.15s" }}
-                />
-                <div
-                  className="bar bar-red overlay-soundwave"
-                  style={{ animationDelay: "0.24s" }}
-                />
-                <div
-                  className="bar bar-red overlay-soundwave"
-                  style={{ animationDelay: "0.36s" }}
-                />
+              <div className="bars-container" aria-hidden="true">
+                {BAR_GAIN.map((gain, i) => (
+                  <div
+                    // biome-ignore lint/suspicious/noArrayIndexKey: fixed set of bars
+                    key={i}
+                    className="bar bar-red bar-level"
+                    style={{ height: `${BAR_MIN_PX + (BAR_MAX_PX - BAR_MIN_PX) * level * gain}px` }}
+                  />
+                ))}
               </div>
-              <span className="overlay-text text-red">{t.overlay.listening}</span>
+              <span className="overlay-text text-red" aria-live="polite">
+                {silent ? t.overlay.noSound : t.overlay.listening}
+              </span>
             </>
           )}
 

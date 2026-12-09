@@ -272,5 +272,6 @@ export const en: Dict = {
     listening: "Listening...",
     processing: "Processing",
     ai: "AI...",
+    noSound: "No sound detected — check the mic",
   },
 };

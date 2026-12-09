@@ -279,6 +279,7 @@ export const fr = {
     listening: "Écoute...",
     processing: "Traitement",
     ai: "IA...",
+    noSound: "Aucun son capté — vérifiez le micro",
   },
 };
 

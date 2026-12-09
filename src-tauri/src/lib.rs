@@ -580,6 +580,7 @@ pub(crate) async fn do_start_recording(
         return Err("Microphone did not deliver audio in time".to_string());
     }
     dev_log!("[TIMING] T+{}ms: microphone live", t0.elapsed().as_millis());
+    spawn_mic_level_feed(&app_handle, Arc::clone(&state.audio_capture));
 
     let (activation, feedback) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -614,6 +615,31 @@ pub(crate) async fn do_start_recording(
         .await;
     }
     Ok(())
+}
+
+/// How often the overlay meter is refreshed while recording (25 Hz).
+const MIC_LEVEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Publish the input level to the overlay (`mic-level`, 0..=1) until the dictation
+/// releases the capture. Reads an atomic the worker updates; never blocks it.
+fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>>) {
+    let Some(overlay) = app_handle.get_webview_window("overlay") else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        // Bounded like the claim itself: a claim leaked by a dead caller must not
+        // keep this loop alive for the rest of the process.
+        while started.elapsed() < audio::MAX_DICTATION {
+            let level = {
+                let capture = capture.lock().unwrap_or_else(|e| e.into_inner());
+                capture.session_in_flight().then(|| capture.level())
+            };
+            let Some(level) = level else { break };
+            let _ = overlay.emit("mic-level", level);
+            tokio::time::sleep(MIC_LEVEL_INTERVAL).await;
+        }
+    });
 }
 
 /// Margin kept suppressed after the start beep ends (see `do_start_recording`).

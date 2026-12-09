@@ -26,7 +26,7 @@ use crate::resampler::AudioResampler;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, RingBuffer};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,7 +87,7 @@ const STALLED_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest a dictation can plausibly hold the capture. Past this, a claim left
 /// behind by a caller that never stopped is taken over rather than blocking
 /// every later dictation.
-const MAX_DICTATION: Duration = Duration::from_secs(600);
+pub(crate) const MAX_DICTATION: Duration = Duration::from_secs(600);
 
 /// Same, before the first sample ever arrived: some devices (Bluetooth HFP) take a few
 /// seconds to start delivering, and giving up early would waste the warm-up open.
@@ -119,6 +119,32 @@ struct WorkerOptions {
     suppress: Arc<AtomicBool>,
     /// Release the device after this long idle following a dictation.
     idle_close: Option<Duration>,
+    /// Display level (0..=1, `f32` bits) of the last chunk recorded; 0 when idle.
+    level: Arc<AtomicU32>,
+}
+
+/// Root mean square of `samples`; 0 for an empty slice.
+#[must_use]
+pub fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = samples.iter().map(|s| s * s).sum();
+    (sum / samples.len() as f32).sqrt()
+}
+
+/// Level floor of the meter: anything quieter reads as silence.
+const LEVEL_FLOOR_DB: f32 = -60.0;
+
+/// Map an RMS amplitude to a 0..=1 meter position on a log (dB) scale, so speech
+/// at a normal distance fills the bars instead of barely moving them.
+#[must_use]
+pub fn display_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0)
 }
 
 /// Seconds of device-rate audio the ring between the cpal callback and the worker can
@@ -189,6 +215,8 @@ pub struct AudioCapture {
     /// Set while the start beep plays: the worker drops what it records meanwhile,
     /// so the beep never reaches the transcription.
     suppress: Arc<AtomicBool>,
+    /// Meter level published by the worker while recording (see `level`).
+    level: Arc<AtomicU32>,
 }
 
 impl AudioCapture {
@@ -203,7 +231,14 @@ impl AudioCapture {
             session_claimed_at: Mutex::new(None),
             opened_device: Mutex::new(None),
             suppress: Arc::new(AtomicBool::new(false)),
+            level: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// The live input level (0..=1) of the dictation in progress; 0 when idle.
+    #[must_use]
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// Set the Voice Activity Detection engine.
@@ -314,6 +349,7 @@ impl AudioCapture {
         let options = WorkerOptions {
             suppress: Arc::clone(&self.suppress),
             idle_close: is_bt.then_some(BT_IDLE_CLOSE),
+            level: Arc::clone(&self.level),
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -618,6 +654,10 @@ fn run_worker(
                     );
                     first_callback_logged = true;
                 }
+                if !samples.is_empty() {
+                    let level = display_level(rms(samples));
+                    options.level.store(level.to_bits(), Ordering::Relaxed);
+                }
                 if !options.suppress.load(Ordering::SeqCst) {
                     process_audio(samples, &vad, &mut frame_accumulator, &mut audio_buffer);
                 }
@@ -685,6 +725,7 @@ fn run_worker(
                     // Note: recording=false is set before the wait intentionally.
                     // New Cmd::Start during the wait is deferred to the next loop iteration.
                     let was_recording = std::mem::replace(&mut recording, false);
+                    options.level.store(0, Ordering::Relaxed);
 
                     // First-PTT race fix: if buffer is empty, wait for audio to arrive.
                     // On first PTT, ALSA can take 2s+ to open. Both Start and Stop
@@ -1013,6 +1054,7 @@ mod tests {
         producer: rtrb::Producer<f32>,
         cmd_tx: mpsc::Sender<Cmd>,
         handle: std::thread::JoinHandle<()>,
+        level: Arc<AtomicU32>,
     }
 
     impl WorkerUnderTest {
@@ -1028,7 +1070,9 @@ mod tests {
             let options = WorkerOptions {
                 suppress,
                 idle_close,
+                level: Arc::new(AtomicU32::new(0)),
             };
+            let level = Arc::clone(&options.level);
             let handle = std::thread::spawn(move || {
                 run_worker(vad, consumer, overrun, cmd_rx, 16_000, 16_000, &options);
             });
@@ -1036,6 +1080,7 @@ mod tests {
                 producer,
                 cmd_tx,
                 handle,
+                level,
             }
         }
 
@@ -1262,6 +1307,50 @@ mod tests {
             "once idle again the worker must release the dead stream"
         );
         worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn rms_of_a_constant_and_of_silence() {
+        assert_eq!(rms(&[]), 0.0);
+        assert_eq!(rms(&[0.0; 160]), 0.0);
+        assert!((rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_level_is_a_clamped_db_scale() {
+        assert_eq!(display_level(0.0), 0.0);
+        assert_eq!(display_level(f32::NAN), 0.0);
+        assert_eq!(display_level(1e-6), 0.0, "below the -60 dB floor");
+        assert!((display_level(1.0) - 1.0).abs() < 1e-6);
+        assert!(
+            (display_level(0.001) - 0.0).abs() < 1e-4,
+            "-60 dB is the floor"
+        );
+        assert!(
+            (display_level(0.031_622_8) - 0.5).abs() < 1e-3,
+            "-30 dB is half way"
+        );
+        assert_eq!(display_level(4.0), 1.0, "clipped input stays at full scale");
+    }
+
+    #[test]
+    fn worker_publishes_the_level_while_recording_and_clears_it_on_stop() {
+        let mut w = WorkerUnderTest::spawn();
+        let level = Arc::clone(&w.level);
+        let _ready = w.start();
+        // Fed before the Start is processed, the audio would go to the pre-roll.
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        w.feed(&[0.5; 1600]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while f32::from_bits(level.load(Ordering::Relaxed)) == 0.0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = f32::from_bits(level.load(Ordering::Relaxed));
+        assert!(seen > 0.8, "a loud feed reads near full scale, got {seen}");
+        let _ = w.stop();
+        assert_eq!(f32::from_bits(level.load(Ordering::Relaxed)), 0.0);
+        w.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
+        w.handle.join().expect("worker panicked");
     }
 
     #[test]

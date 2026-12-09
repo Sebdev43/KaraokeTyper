@@ -271,7 +271,15 @@ export const en: Dict = {
     ready: "Ready",
     listening: "Listening...",
     processing: "Processing",
-    ai: "AI...",
+    transcribingWith: (engine: string) => `${engine}…`,
+    errors: {
+      no_audio: "No sound recorded — check the selected mic",
+      mic_failed: "The mic did not start — check Settings → Audio",
+      model_missing: "Model missing — download it in Settings → Models",
+      timeout: "Transcription took too long and was dropped — try again",
+      transcription_failed: "Transcription failed — try again",
+      typing_failed: "The text could not be typed",
+    },
     noSound: "No sound detected — check the mic",
   },
 };

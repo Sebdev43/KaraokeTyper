@@ -7,6 +7,7 @@
 //! always runs to completion before the next session starts, and the machine is told
 //! when it drained — which is what lets a press made meanwhile start that session.
 
+use crate::session_feedback::OverlayError;
 use crate::shortcut_activation::{ActivationRules, Effect, KeyEvent, SharedMachine};
 use crate::AppState;
 use futures::FutureExt;
@@ -140,7 +141,13 @@ async fn begin_recording(app_handle: &AppHandle, machine: &SharedMachine) {
                 e
             );
             machine.on_start_failed();
-            crate::hide_overlay_animated(app_handle);
+            // A stop that landed before the mic delivered, or a second start racing
+            // a live one: not a failure the user has to act on.
+            if e.starts_with("Recording stopped before") || e.contains("already in flight") {
+                crate::hide_overlay_animated(app_handle);
+            } else {
+                crate::show_overlay_error(app_handle, OverlayError::from_pipeline(&e));
+            }
         }
     }
 }
@@ -171,7 +178,7 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
                 t0.elapsed().as_millis(),
                 e
             );
-            crate::hide_overlay_animated(app_handle);
+            crate::show_overlay_error(app_handle, OverlayError::from_pipeline(&e));
             return;
         }
     };
@@ -211,7 +218,7 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
         crate::do_type_text(transcription, app_handle, settings),
     )
     .await;
-    if !hide_before_paste {
+    if !hide_before_paste && pasted.is_ok() {
         crate::hide_overlay_animated(app_handle);
     }
     match pasted {
@@ -219,11 +226,14 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
             "[TIMING] T+{}ms: ========== SESSION COMPLETE ==========",
             t0.elapsed().as_millis()
         ),
-        Err(e) => crate::dev_log!(
-            "[TIMING] T+{}ms: paste FAILED: {}",
-            t0.elapsed().as_millis(),
-            e
-        ),
+        Err(e) => {
+            crate::dev_log!(
+                "[TIMING] T+{}ms: paste FAILED: {}",
+                t0.elapsed().as_millis(),
+                e
+            );
+            crate::show_overlay_error(app_handle, OverlayError::TypingFailed);
+        }
     }
 }
 

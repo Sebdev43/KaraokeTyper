@@ -2,7 +2,16 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { initUiLanguage, useT } from "@/i18n";
 
-type OverlayState = "idle" | "recording" | "processing";
+type OverlayState = "idle" | "recording" | "processing" | "error";
+
+/** Codes sent by the backend with `overlay-error` (session_feedback.rs). */
+type OverlayErrorCode =
+  | "no_audio"
+  | "mic_failed"
+  | "model_missing"
+  | "timeout"
+  | "transcription_failed"
+  | "typing_failed";
 
 // Length of the fade-out. Must stay in sync with two other places, because all three
 // describe the same animation: the `transition: opacity` in src/styles/overlay.css,
@@ -30,6 +39,8 @@ function RecordingOverlay() {
   const [showContent, setShowContent] = useState(false);
   const [level, setLevel] = useState(0);
   const [silent, setSilent] = useState(false);
+  const [engine, setEngine] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<OverlayErrorCode>("transcription_failed");
   // When the mic last heard something (or the recording started).
   const lastSoundAt = useRef(0);
 
@@ -57,6 +68,7 @@ function RecordingOverlay() {
       const unlistenShow = await listen<string>("show-overlay", (event) => {
         const newState = event.payload as OverlayState;
         if (newState === "recording") {
+          setEngine(null);
           lastSoundAt.current = performance.now();
           setLevel(0);
           setSilent(false);
@@ -92,6 +104,16 @@ function RecordingOverlay() {
         setSilent(now - lastSoundAt.current > SILENCE_HINT_MS);
       });
       unlisteners.push(unlistenLevel);
+
+      const unlistenEngine = await listen<string>("overlay-engine", (event) => {
+        setEngine(event.payload);
+      });
+      unlisteners.push(unlistenEngine);
+
+      const unlistenError = await listen<OverlayErrorCode>("overlay-error", (event) => {
+        setErrorCode(event.payload);
+      });
+      unlisteners.push(unlistenError);
     };
 
     setupListeners();
@@ -178,7 +200,19 @@ function RecordingOverlay() {
                 />
                 <div className="bar bar-amber overlay-shimmer" style={{ animationDelay: "0.6s" }} />
               </div>
-              <span className="overlay-text text-amber">{t.overlay.ai}</span>
+              <span className="overlay-text text-amber">
+                {engine ? t.overlay.transcribingWith(engine) : t.overlay.processing}
+              </span>
+            </>
+          )}
+
+          {/* Error State: what failed and what to do, then the backend fades it out */}
+          {state === "error" && (
+            <>
+              <div className="dot dot-red" />
+              <span className="overlay-text overlay-error text-red" role="alert">
+                {t.overlay.errors[errorCode]}
+              </span>
             </>
           )}
         </>

@@ -43,6 +43,7 @@ mod model_downloader;
 mod ollama_client;
 mod output;
 mod resampler;
+mod session_feedback;
 mod shortcut_activation;
 mod shortcut_session;
 mod stt;
@@ -167,14 +168,14 @@ impl AppState {
         }
     }
 
-    /// Route on the raw duration, then run the inference off the async runtime.
+    /// Run the inference on `lane` (see `EngineSlots::lane_for_recording`) off the
+    /// async runtime.
     async fn transcribe(
         &self,
-        duration_secs: f32,
+        lane: stt::SttLane,
         padded_audio: Vec<f32>,
         prompt_for_whisper: Option<String>,
     ) -> Result<String, String> {
-        let lane = self.engines.lane_for_recording(&self.config, duration_secs);
         let engines = self.engines.clone();
         let config = Arc::clone(&self.config);
         tokio::task::spawn_blocking(move || {
@@ -863,10 +864,28 @@ async fn stop_and_transcribe(
     } else {
         Some(initial_prompt.clone())
     };
+    // Routed here rather than inside `transcribe` so the overlay can name the engine
+    // that is about to run instead of a generic "processing".
+    let lane = state
+        .engines
+        .lane_for_recording(&state.config, duration_secs);
+    if let Some(overlay) = app_handle.get_webview_window("overlay") {
+        let engine = match lane {
+            stt::SttLane::FastParakeet => stt::EngineType::Parakeet,
+            stt::SttLane::Primary => {
+                state
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stt_backend
+            }
+        };
+        let _ = overlay.emit("overlay-engine", session_feedback::engine_label(engine));
+    }
     let transcription = with_deadline(
         "Transcription",
         transcription_timeout(duration_secs),
-        state.transcribe(duration_secs, padded_audio, prompt_for_whisper),
+        state.transcribe(lane, padded_audio, prompt_for_whisper),
     )
     .await?;
 
@@ -1149,6 +1168,28 @@ pub(crate) fn hide_overlay_animated(app: &AppHandle) {
             }
         });
     }
+}
+
+/// How long a dictation error stays on screen before the overlay fades out.
+const OVERLAY_ERROR_MS: u64 = 4_000;
+
+/// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS` unless a
+/// new session took the overlay over meanwhile.
+pub(crate) fn show_overlay_error(app: &AppHandle, error: session_feedback::OverlayError) {
+    dev_log!("[OVERLAY] Error shown: {:?}", error);
+    if let Some(window) = app.get_webview_window("overlay") {
+        // Before the state change, so the error state never renders without its text.
+        let _ = window.emit("overlay-error", error);
+    }
+    show_overlay_with_state(app, "error");
+    let generation = OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(OVERLAY_ERROR_MS)).await;
+        if OVERLAY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            hide_overlay_animated(&app);
+        }
+    });
 }
 
 /// Hide the overlay at once, without the fade-out. The event still has to be emitted:
@@ -1491,10 +1532,13 @@ async fn transcribe_audio(
         Some(initial_prompt)
     };
 
+    let lane = state
+        .engines
+        .lane_for_recording(&state.config, duration_secs);
     let transcription = with_deadline(
         "Transcription",
         transcription_timeout(duration_secs),
-        state.transcribe(duration_secs, padded_audio, prompt_for_whisper),
+        state.transcribe(lane, padded_audio, prompt_for_whisper),
     )
     .await?;
 

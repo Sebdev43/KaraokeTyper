@@ -278,7 +278,15 @@ export const fr = {
     ready: "Prêt",
     listening: "Écoute...",
     processing: "Traitement",
-    ai: "IA...",
+    transcribingWith: (engine: string) => `${engine}…`,
+    errors: {
+      no_audio: "Aucun son enregistré — vérifiez le micro choisi",
+      mic_failed: "Le micro n'a pas démarré — vérifiez Paramètres → Audio",
+      model_missing: "Modèle absent — téléchargez-le dans Paramètres → Modèles",
+      timeout: "Transcription trop longue, abandonnée — réessayez",
+      transcription_failed: "La transcription a échoué — réessayez",
+      typing_failed: "Le texte n'a pas pu être tapé",
+    },
     noSound: "Aucun son capté — vérifiez le micro",
   },
 };

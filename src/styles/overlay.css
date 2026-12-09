@@ -76,6 +76,13 @@ body {
   color: #f87171;
 }
 
+/* Error messages are sentences: let them wrap inside the 300px window. */
+.overlay-error {
+  white-space: normal;
+  max-width: 236px;
+  line-height: 1.3;
+}
+
 .text-amber {
   color: #fbbf24;
 }

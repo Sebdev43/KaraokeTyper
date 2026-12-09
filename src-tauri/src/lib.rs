@@ -54,6 +54,8 @@ mod updater;
 mod vad;
 
 // Linux-specific modules
+#[cfg(debug_assertions)]
+mod e2e_trigger;
 #[cfg(target_os = "linux")]
 mod evdev_listener;
 
@@ -2280,6 +2282,8 @@ pub fn run() {
             // NOTE: Delayed start to avoid Bluetooth audio interference during device enumeration
             dev_log!("[KEYBOARD] Starting push-to-talk listener (delayed)...");
             let app_handle_keyboard = app.handle().clone();
+            #[cfg(debug_assertions)]
+            e2e_trigger::start_if_requested(app.handle().clone());
 
             tauri::async_runtime::spawn(async move {
                 // Delay startup to let Bluetooth audio devices stabilize

@@ -2095,6 +2095,7 @@ pub fn run() {
             get_system_info,
             gnome_extension::check_focused_window_extension,
             gnome_extension::install_focused_window_extension,
+            gnome_extension::enable_focused_window_extension,
             gnome_extension::remove_focused_window_extension,
             get_autostart_enabled,
             set_autostart_enabled,
@@ -2152,6 +2153,14 @@ pub fn run() {
             // Create overlay window programmatically (like Handy)
             // Not in tauri.conf.json — gives full control over window properties
             create_overlay_window(app.handle());
+
+            // Refresh/enable the GNOME terminal-detection extension off the main
+            // thread: it shells out to gnome-extensions and gsettings.
+            #[cfg(target_os = "linux")]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || gnome_extension::maintain_on_startup(&app_handle));
+            }
 
             // Initialize STT engine at startup
             dev_log!("[STARTUP] Initializing STT engine...");

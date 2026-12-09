@@ -202,6 +202,14 @@ async installFocusedWindowExtension() : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async enableFocusedWindowExtension() : Promise<Result<GnomeExtensionStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("enable_focused_window_extension") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async removeFocusedWindowExtension() : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("remove_focused_window_extension") };
@@ -471,7 +479,32 @@ export type EngineType = "whisper" |
  * language, and transcribes in it (translation is never requested).
  */
 "canary" | "sense-voice" | "moonshine"
-export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; needs_restart: boolean }
+/**
+ * Why the extension is installed but not doing its job, so the UI can say
+ * what is actually wrong instead of a generic "not enabled".
+ */
+export type GnomeExtensionReason =
+/**
+ * GNOME Shell refuses it: its version is not in `shell-version`.
+ */
+"out_of_date" |
+/**
+ * `org.gnome.shell disable-user-extensions` is true.
+ */
+"user_extensions_disabled" |
+/**
+ * Enabled, but GNOME Shell on Wayland only loads new extensions at login.
+ */
+"needs_relogin" |
+/**
+ * GNOME Shell failed to load it.
+ */
+"error" |
+/**
+ * Installed but switched off.
+ */
+"disabled"
+export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; needs_restart: boolean; reason: GnomeExtensionReason | null }
 /**
  * GPU acceleration status
  */

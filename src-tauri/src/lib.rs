@@ -413,6 +413,11 @@ async fn init_stt(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(
             let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
             config.audio_device_name.clone()
         };
+        // Tell the overlay when the chosen microphone is missing and which one stands in.
+        let notice_handle = app_handle.clone();
+        capture.set_device_notifier(Arc::new(move |notice| {
+            let _ = notice_handle.emit("audio-device", notice);
+        }));
         dev_log!("[AUDIO] Spawning audio worker (pre-open)...");
         match capture.open_stream(device_name.as_deref()) {
             Ok(()) => dev_log!("[AUDIO] ✅ Audio worker spawned — stream opening in background"),
@@ -496,6 +501,27 @@ pub(crate) async fn do_start_recording(
         t0.elapsed().as_millis()
     );
 
+    // While on a stand-in, look for the preferred device off the async runtime and
+    // outside the capture lock: pactl or a cpal enumeration can take a while.
+    let preferred_present = if state
+        .audio_capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_fallback()
+    {
+        let wanted = state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_device_name
+            .clone();
+        tokio::task::spawn_blocking(move || audio::preferred_device_present(wanted.as_deref()))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
     // Open worker if not already running, then send Start command
     let ready = {
         let mut capture = state
@@ -524,6 +550,7 @@ pub(crate) async fn do_start_recording(
             capture.stream_failed(),
             capture.opened_device().as_deref(),
             device_name.as_deref(),
+            capture.preferred_returned(preferred_present),
         ) {
             dev_log!(
                 "[TIMING] T+{}ms: Spawning audio worker...",

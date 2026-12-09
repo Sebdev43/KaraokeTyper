@@ -22,6 +22,12 @@ type OverlayErrorCode =
   | "transcription_failed"
   | "typing_failed";
 
+/** Payload of `audio-device` (audio.rs `DeviceNotice`). */
+type DeviceNotice =
+  | { kind: "fallback"; wanted: string; using: string }
+  | { kind: "no_microphone" }
+  | { kind: "restored" };
+
 // Length of the fade-out. Must stay in sync with the `.overlay-pill` transition in
 // src/styles/overlay.css and OVERLAY_FADE_OUT_MS in src-tauri/src/lib.rs: all three
 // describe the same animation.
@@ -57,6 +63,8 @@ function RecordingOverlay() {
   const [silent, setSilent] = useState(false);
   const [engine, setEngine] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<OverlayErrorCode>("transcription_failed");
+  // Set while the worker records on a stand-in for a missing chosen mic.
+  const [backupMic, setBackupMic] = useState<{ wanted: string; using: string } | null>(null);
   // When the mic last heard something (or the recording started).
   const lastSoundAt = useRef(0);
   // Latest level from the backend; the animation loop eases towards it.
@@ -120,6 +128,17 @@ function RecordingOverlay() {
 
       unlisteners.push(await listen<string>("overlay-engine", (event) => setEngine(event.payload)));
 
+      // Sent when the worker opens, often before any dictation: the state is kept
+      // until the chosen mic is back.
+      unlisteners.push(
+        await listen<DeviceNotice>("audio-device", (event) => {
+          const notice = event.payload;
+          setBackupMic(
+            notice.kind === "fallback" ? { wanted: notice.wanted, using: notice.using } : null,
+          );
+        }),
+      );
+
       unlisteners.push(
         await listen<OverlayErrorCode>("overlay-error", (event) => setErrorCode(event.payload)),
       );
@@ -177,7 +196,8 @@ function RecordingOverlay() {
       case "starting":
         return t.overlay.starting;
       case "recording":
-        return silent ? t.overlay.noSound : t.overlay.listening;
+        if (silent) return t.overlay.noSound;
+        return backupMic ? t.overlay.listeningBackup : t.overlay.listening;
       case "processing":
         return engine ? t.overlay.transcribingWith(engine) : t.overlay.processing;
       case "done":
@@ -217,6 +237,7 @@ function RecordingOverlay() {
             className="overlay-label"
             role={state === "error" ? "alert" : undefined}
             aria-live={state === "error" ? undefined : "polite"}
+            title={backupMic ? t.overlay.backupMic(backupMic.wanted, backupMic.using) : undefined}
           >
             {label}
           </span>

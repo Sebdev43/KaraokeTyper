@@ -313,5 +313,8 @@ export const en: Dict = {
       typing_failed: "Text not typed — recover it in Settings → History",
     },
     noSound: "No sound — check the mic",
+    listeningBackup: "Listening · backup mic",
+    backupMic: (wanted: string, using: string) =>
+      `Chosen mic missing (${wanted}): dictating with ${using}`,
   },
 };

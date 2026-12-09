@@ -319,6 +319,9 @@ export const fr = {
       typing_failed: "Texte non tapé — récupérez-le dans Paramètres → Historique",
     },
     noSound: "Aucun son — vérifiez le micro",
+    listeningBackup: "Écoute · micro de secours",
+    backupMic: (wanted: string, using: string) =>
+      `Micro choisi absent (${wanted}) : dictée sur ${using}`,
   },
 };
 

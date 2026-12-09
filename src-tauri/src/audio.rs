@@ -74,6 +74,7 @@ fn scopeguard<T, F: FnOnce(T)>(value: T, f: F) -> ScopeGuard<T, F> {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Validate device names to prevent command injection via pactl
+#[cfg(target_os = "linux")]
 fn is_valid_device_name(name: &str) -> bool {
     name.chars()
         .all(|c| c.is_alphanumeric() || "_.:-,=".contains(c))
@@ -213,9 +214,42 @@ pub fn needs_reopen(
     stream_failed: bool,
     opened_device: Option<&str>,
     wanted_device: Option<&str>,
+    preferred_back: bool,
 ) -> bool {
-    !worker_alive || stream_failed || opened_device != wanted_device
+    !worker_alive || stream_failed || opened_device != wanted_device || preferred_back
 }
+
+/// What the UI is told about the microphone the worker opened (`audio-device` event).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceNotice {
+    /// The preferred device is missing: `using` stands in for it.
+    Fallback { wanted: String, using: String },
+    /// No microphone could be opened at all.
+    NoMicrophone,
+    /// Back on the preferred device after a fallback.
+    Restored,
+}
+
+/// What a freshly resolved worker reports, given the preference the previous worker
+/// stood in for. Edge-triggered so a respawn on the same stand-in (idle close, stream
+/// error) does not repeat the notice, while a switch to another missing device does.
+fn device_notice(
+    was_fallback_for: Option<&str>,
+    fallback_from: Option<&str>,
+    using: impl FnOnce() -> String,
+) -> Option<DeviceNotice> {
+    match (fallback_from, was_fallback_for) {
+        (Some(wanted), previous) if previous != Some(wanted) => Some(DeviceNotice::Fallback {
+            wanted: wanted.to_owned(),
+            using: using(),
+        }),
+        (None, Some(_)) => Some(DeviceNotice::Restored),
+        _ => None,
+    }
+}
+
+pub type DeviceNotifier = Arc<dyn Fn(DeviceNotice) + Send + Sync>;
 
 /// How long the worker waits for a command before draining the ring again — the upper
 /// bound on how long fresh audio waits before the worker sees it.
@@ -260,6 +294,15 @@ pub struct AudioCapture {
     level: Arc<AtomicU32>,
     /// Peak of the dictation in progress or just ended (see `session_peak`).
     peak: Arc<AtomicU32>,
+    /// Whether the live worker runs on a stand-in because the preferred device was
+    /// missing when it opened (the preference it stands in for): the next dictation
+    /// reopens once that device is back.
+    fallback_for: Arc<Mutex<Option<String>>>,
+    /// Whether the preferred device was listed at the last check made while on a
+    /// fallback, so only its return (absent, then present) triggers a reopen.
+    preferred_seen: Arc<AtomicBool>,
+    /// Told when the worker falls back from, or returns to, the preferred device.
+    device_notifier: Option<DeviceNotifier>,
 }
 
 impl AudioCapture {
@@ -276,6 +319,9 @@ impl AudioCapture {
             suppress: Arc::new(AtomicBool::new(false)),
             level: Arc::new(AtomicU32::new(0)),
             peak: Arc::new(AtomicU32::new(NO_PEAK)),
+            fallback_for: Arc::new(Mutex::new(None)),
+            preferred_seen: Arc::new(AtomicBool::new(false)),
+            device_notifier: None,
         }
     }
 
@@ -350,6 +396,30 @@ impl AudioCapture {
             .is_some()
     }
 
+    /// Report device fallbacks (and a missing microphone) to `notify`.
+    pub fn set_device_notifier(&mut self, notify: DeviceNotifier) {
+        self.device_notifier = Some(notify);
+    }
+
+    /// Whether the live worker stands in for a preferred device that was missing.
+    #[must_use]
+    pub fn on_fallback(&self) -> bool {
+        self.fallback_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Whether the preferred device just came back, given whether it is listed now.
+    /// Edge-triggered: a device listed but not openable is retried only once it has
+    /// disappeared and come back, never on every dictation.
+    #[must_use]
+    pub fn preferred_returned(&self, present_now: bool) -> bool {
+        self.on_fallback()
+            && !self.preferred_seen.swap(present_now, Ordering::SeqCst)
+            && present_now
+    }
+
     /// The device the current worker was opened on.
     #[must_use]
     pub fn opened_device(&self) -> Option<String> {
@@ -412,6 +482,15 @@ impl AudioCapture {
         let is_open = Arc::clone(&self.is_open);
         let stream_error = Arc::clone(&self.stream_error);
         let device_name_owned = device_name.map(|s| s.to_string());
+        let fallback_for = Arc::clone(&self.fallback_for);
+        // What the worker being replaced stood in for: the UI was told then, a
+        // respawn on the same stand-in must not repeat the notice.
+        let was_fallback_for = fallback_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let preferred_seen = Arc::clone(&self.preferred_seen);
+        let notifier = self.device_notifier.clone();
 
         let worker = std::thread::spawn(move || {
             // Guard: ensure is_open is always set to false on exit (normal or panic)
@@ -422,9 +501,32 @@ impl AudioCapture {
 
             // ── Step 1: Resolve device (can be slow for ALSA) ──
             let device = match resolve_device(device_name_owned.as_deref()) {
-                Ok(d) => d,
+                Ok(resolved) => {
+                    if let Some(wanted) = &resolved.fallback_from {
+                        // Listed but not openable (busy, A2DP-only headset) counts as
+                        // seen: only a later disappear-and-return triggers a retry.
+                        // Stored before the fallback is published, so a start in
+                        // between never reads a stale `preferred_seen`.
+                        preferred_seen
+                            .store(preferred_device_present(Some(wanted)), Ordering::SeqCst);
+                    }
+                    *fallback_for.lock().unwrap_or_else(|e| e.into_inner()) =
+                        resolved.fallback_from.clone();
+                    let notice = device_notice(
+                        was_fallback_for.as_deref(),
+                        resolved.fallback_from.as_deref(),
+                        || resolved.device.name().unwrap_or_else(|_| "unknown".into()),
+                    );
+                    if let (Some(notify), Some(notice)) = (&notifier, notice) {
+                        notify(notice);
+                    }
+                    resolved.device
+                }
                 Err(e) => {
                     crate::dev_log!("[AUDIO/WORKER] Failed to resolve device: {}", e);
+                    if let Some(notify) = &notifier {
+                        notify(DeviceNotice::NoMicrophone);
+                    }
                     return;
                 }
             };
@@ -983,82 +1085,216 @@ fn flush_vad_accumulator(
 
 // ── Device resolution (extracted for worker thread) ──────────────────────────
 
-fn resolve_device(device_name: Option<&str>) -> Result<cpal::Device, String> {
-    let host = cpal::default_host();
+/// The device the worker opened, and the preferred one it stands in for when the
+/// preferred one could not be opened.
+struct ResolvedDevice {
+    device: cpal::Device,
+    fallback_from: Option<String>,
+}
 
+/// What the user asked for, or `None` when they asked for the system default.
+fn preferred_name(device_name: Option<&str>) -> Option<&str> {
     match device_name {
-        None | Some("pipewire") | Some("default") | Some("") => {
-            crate::dev_log!("[AUDIO/WORKER] Using default input device (fast path)");
-            host.default_input_device()
-                .ok_or("No default input device available".to_string())
-        }
-        Some(name) if name.starts_with("plughw:") => {
-            crate::dev_log!("[AUDIO/WORKER] Opening ALSA device: {}", name);
-            let found = host
-                .input_devices()
-                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                .find(|d| d.name().map(|n| n == name).unwrap_or(false));
+        None | Some("pipewire" | "default" | "") => None,
+        Some(name) => Some(name),
+    }
+}
 
-            match found {
-                Some(dev) => Ok(dev),
-                None => Err(format!(
-                    "ALSA device '{}' not found (not yet available?)",
-                    name
-                )),
-            }
+/// The preferred device when it is there, else the system default, else the first
+/// input the host lists. Each source is only queried when the previous one came
+/// up empty: enumeration costs 1-2 s on ALSA. The flag tells a fallback apart.
+fn first_available<D>(
+    preferred: Option<D>,
+    system_default: impl FnOnce() -> Option<D>,
+    any_input: impl FnOnce() -> Option<D>,
+) -> Option<(D, bool)> {
+    if let Some(device) = preferred {
+        return Some((device, false));
+    }
+    system_default()
+        .or_else(any_input)
+        .map(|device| (device, true))
+}
+
+/// The preference a stand-in replaces. Asking for the system default and getting
+/// another input is no fallback from the user's choice: nothing to report or retry.
+fn fallback_from(wanted: Option<&str>, fell_back: bool) -> Option<String> {
+    wanted.filter(|_| fell_back).map(str::to_owned)
+}
+
+/// Never leaves the user without a microphone while one exists: a preferred device
+/// that is unplugged (a USB webcam, a headset out of range) gives way to the system
+/// default, then to any input. The preference itself is left alone so the device is
+/// picked up again once it comes back (see `preferred_device_present`).
+fn resolve_device(device_name: Option<&str>) -> Result<ResolvedDevice, String> {
+    let host = cpal::default_host();
+    let wanted = preferred_name(device_name);
+
+    let preferred = match wanted {
+        Some(name) => open_preferred(&host, name)?,
+        None => None,
+    };
+
+    let (device, fell_back) = first_available(
+        preferred,
+        || host.default_input_device(),
+        || host.input_devices().ok().and_then(|mut d| d.next()),
+    )
+    .ok_or_else(|| "No microphone detected".to_string())?;
+
+    let fallback_from = fallback_from(wanted, fell_back);
+    if let Some(name) = &fallback_from {
+        crate::dev_log!(
+            "[AUDIO/WORKER] Preferred device '{}' unavailable, falling back to {}",
+            name,
+            device.name().unwrap_or_else(|_| "unknown".to_string())
+        );
+    }
+    Ok(ResolvedDevice {
+        device,
+        fallback_from,
+    })
+}
+
+/// Open the device the user picked, `Ok(None)` when it is not there right now.
+#[cfg(target_os = "linux")]
+fn open_preferred(host: &cpal::Host, name: &str) -> Result<Option<cpal::Device>, String> {
+    if name.starts_with("plughw:") {
+        crate::dev_log!("[AUDIO/WORKER] Opening ALSA device: {}", name);
+        return Ok(find_input_by_name(host, name));
+    }
+
+    crate::dev_log!(
+        "[AUDIO/WORKER] PipeWire source: {}, setting as default...",
+        name
+    );
+    if !is_valid_device_name(name) {
+        return Err(format!("Invalid device name: '{}'", name));
+    }
+
+    // Bluetooth: switch card to headset profile (HFP) for mic access
+    if let Some(card_name) = bluez_card_name(name) {
+        crate::dev_log!(
+            "[AUDIO/BT] Switching {} to headset-head-unit for mic access",
+            card_name
+        );
+        match std::process::Command::new("pactl")
+            .args(["set-card-profile", &card_name, "headset-head-unit"])
+            .output()
+        {
+            Ok(o) if !o.status.success() => crate::dev_log!(
+                "[AUDIO/BT] pactl set-card-profile failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => crate::dev_log!("[AUDIO/BT] Failed to run pactl: {}", e),
+            _ => {}
         }
-        Some(name) => {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // PipeWire refuses an unknown source: that refusal is how a missing one shows.
+    match std::process::Command::new("pactl")
+        .args(["set-default-source", name])
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
             crate::dev_log!(
-                "[AUDIO/WORKER] PipeWire source: {}, setting as default...",
-                name
+                "[AUDIO/WORKER] pactl set-default-source failed: {}",
+                String::from_utf8_lossy(&o.stderr)
             );
-
-            if !is_valid_device_name(name) {
-                return Err(format!("Invalid device name: '{}'", name));
-            }
-
-            // Bluetooth: switch card to headset profile (HFP) for mic access
-            if name.starts_with("bluez_input.") {
-                let mac = name
-                    .strip_prefix("bluez_input.")
-                    .and_then(|m| m.rsplitn(2, '.').last())
-                    .unwrap_or("");
-                let card_name = format!("bluez_card.{}", mac);
-                crate::dev_log!(
-                    "[AUDIO/BT] Switching {} to headset-head-unit for mic access",
-                    card_name
-                );
-                match std::process::Command::new("pactl")
-                    .args(["set-card-profile", &card_name, "headset-head-unit"])
-                    .output()
-                {
-                    Ok(o) if !o.status.success() => crate::dev_log!(
-                        "[AUDIO/BT] pactl set-card-profile failed: {}",
-                        String::from_utf8_lossy(&o.stderr)
-                    ),
-                    Err(e) => crate::dev_log!("[AUDIO/BT] Failed to run pactl: {}", e),
-                    _ => {}
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-
-            match std::process::Command::new("pactl")
-                .args(["set-default-source", name])
-                .output()
-            {
-                Ok(o) if !o.status.success() => crate::dev_log!(
-                    "[AUDIO/WORKER] pactl set-default-source failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-                Err(e) => crate::dev_log!("[AUDIO/WORKER] Failed to run pactl: {}", e),
-                _ => {}
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            crate::dev_log!("[AUDIO/WORKER] Opening CPAL default (routed to PipeWire source)");
-            host.default_input_device()
-                .ok_or("No default input device available".to_string())
+            return Ok(None);
+        }
+        Err(e) => {
+            crate::dev_log!("[AUDIO/WORKER] Failed to run pactl: {}", e);
+            return Ok(None);
         }
     }
+    std::thread::sleep(Duration::from_millis(100));
+    crate::dev_log!("[AUDIO/WORKER] Opening CPAL default (routed to PipeWire source)");
+    Ok(host.default_input_device())
+}
+
+/// Open the device the user picked, `Ok(None)` when it is not there right now.
+/// Elsewhere the names offered in settings are cpal's own, so they are matched as is.
+#[cfg(not(target_os = "linux"))]
+fn open_preferred(host: &cpal::Host, name: &str) -> Result<Option<cpal::Device>, String> {
+    crate::dev_log!("[AUDIO/WORKER] Opening input device: {}", name);
+    Ok(find_input_by_name(host, name))
+}
+
+fn find_input_by_name(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    host.input_devices()
+        .ok()?
+        .find(|d| d.name().is_ok_and(|n| n == name))
+}
+
+#[cfg(target_os = "linux")]
+fn bluez_card_name(source: &str) -> Option<String> {
+    let mac = source
+        .strip_prefix("bluez_input.")?
+        .rsplitn(2, '.')
+        .last()?;
+    Some(format!("bluez_card.{}", mac))
+}
+
+#[cfg(target_os = "linux")]
+/// ALSA card id inside `plughw:CARD=<id>,DEV=<n>`.
+fn alsa_card_id(device: &str) -> Option<&str> {
+    device
+        .strip_prefix("plughw:CARD=")?
+        .split(',')
+        .next()
+        .filter(|id| !id.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+/// Card ids listed in `/proc/asound/cards` (` 1 [Generic        ]: HDA-Intel - ...`).
+fn alsa_card_ids(cards: &str) -> impl Iterator<Item = &str> {
+    cards.lines().filter_map(|line| {
+        let (_, rest) = line.split_once('[')?;
+        let (id, _) = rest.split_once(']')?;
+        Some(id.trim())
+    })
+}
+
+/// Whether the preferred device is back, checked before each dictation while the
+/// worker runs on a fallback. Cheap where it can be: a file read for ALSA cards.
+#[must_use]
+pub fn preferred_device_present(device_name: Option<&str>) -> bool {
+    let Some(name) = preferred_name(device_name) else {
+        return false;
+    };
+    preferred_present_on_host(name)
+}
+
+#[cfg(target_os = "linux")]
+fn preferred_present_on_host(name: &str) -> bool {
+    if let Some(card) = alsa_card_id(name) {
+        return std::fs::read_to_string("/proc/asound/cards")
+            .is_ok_and(|cards| alsa_card_ids(&cards).any(|id| id == card));
+    }
+    // A Bluetooth headset only exposes its source once in HFP: the card is what tells
+    // it is connected, and opening it switches the profile.
+    let (listing, wanted) = match bluez_card_name(name) {
+        Some(card) => ("cards", card),
+        None => ("sources", name.to_string()),
+    };
+    std::process::Command::new("pactl")
+        .args(["list", "short", listing])
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.split('\t').nth(1) == Some(wanted.as_str()))
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preferred_present_on_host(name: &str) -> bool {
+    find_input_by_name(&cpal::default_host(), name).is_some()
 }
 
 // ── Config negotiation (extracted for worker thread) ─────────────────────────
@@ -1212,20 +1448,200 @@ mod tests {
     #[test]
     fn reopen_is_decided_on_the_worker_and_the_device_it_holds() {
         // Nothing running: open.
-        assert!(needs_reopen(false, false, None, None));
+        assert!(needs_reopen(false, false, None, None, false));
         // Live worker on the wanted device, nothing reported: leave it alone. This
         // is the case the claim protects — reopening here kills the dictation.
-        assert!(!needs_reopen(true, false, Some("mic-a"), Some("mic-a")));
+        assert!(!needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // Enumerating (worker alive, nothing reported) on the wanted device: the
         // Start is already queued on it, do not respawn.
-        assert!(!needs_reopen(true, false, Some("mic-a"), Some("mic-a")));
+        assert!(!needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // A reported failure does justify a respawn.
-        assert!(needs_reopen(true, true, Some("mic-a"), Some("mic-a")));
+        assert!(needs_reopen(
+            true,
+            true,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
         // A device change the settings window deferred is picked up here.
-        assert!(needs_reopen(true, false, Some("mic-a"), Some("mic-b")));
-        assert!(needs_reopen(true, false, None, Some("mic-b")));
+        assert!(needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-b"),
+            false
+        ));
+        assert!(needs_reopen(true, false, None, Some("mic-b"), false));
         // A worker that died must be replaced whatever the device says.
-        assert!(needs_reopen(false, false, Some("mic-a"), Some("mic-a")));
+        assert!(needs_reopen(
+            false,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            false
+        ));
+        // Running on a stand-in while the preferred device came back: reopen on it.
+        assert!(needs_reopen(
+            true,
+            false,
+            Some("mic-a"),
+            Some("mic-a"),
+            true
+        ));
+    }
+
+    #[test]
+    fn the_preferred_device_wins_and_no_other_source_is_queried() {
+        let picked = first_available(
+            Some("webcam"),
+            || panic!("default queried although the preferred device opened"),
+            || panic!("inputs enumerated although the preferred device opened"),
+        );
+        assert_eq!(picked, Some(("webcam", false)));
+    }
+
+    #[test]
+    fn a_missing_device_falls_back_to_the_default_then_to_any_input() {
+        assert_eq!(
+            first_available(None, || Some("default"), || panic!("enumerated")),
+            Some(("default", true))
+        );
+        assert_eq!(
+            first_available(None, || None, || Some("first")),
+            Some(("first", true))
+        );
+        assert_eq!(first_available::<&str>(None, || None, || None), None);
+    }
+
+    #[test]
+    fn default_aliases_are_not_a_preference() {
+        for alias in [None, Some(""), Some("default"), Some("pipewire")] {
+            assert_eq!(preferred_name(alias), None);
+            assert!(!preferred_device_present(alias));
+        }
+        assert_eq!(preferred_name(Some("mic")), Some("mic"));
+    }
+
+    #[test]
+    fn only_a_missed_preference_is_a_fallback() {
+        assert_eq!(
+            fallback_from(Some("webcam"), true),
+            Some("webcam".to_string())
+        );
+        assert_eq!(fallback_from(Some("webcam"), false), None);
+        assert_eq!(fallback_from(None, true), None);
+        assert_eq!(fallback_from(None, false), None);
+    }
+
+    #[test]
+    fn a_fallback_is_announced_once_and_its_end_too() {
+        let using = || "Built-in mic".to_string();
+        assert_eq!(
+            device_notice(None, Some("webcam"), using),
+            Some(DeviceNotice::Fallback {
+                wanted: "webcam".into(),
+                using: "Built-in mic".into()
+            })
+        );
+        // Respawn on the same stand-in: already said.
+        assert_eq!(
+            device_notice(Some("webcam"), Some("webcam"), || panic!("named again")),
+            None
+        );
+        // Switched to another missing device: say which one now.
+        assert_eq!(
+            device_notice(Some("webcam"), Some("headset"), using),
+            Some(DeviceNotice::Fallback {
+                wanted: "headset".into(),
+                using: "Built-in mic".into()
+            })
+        );
+        // Back on the preferred device.
+        assert_eq!(
+            device_notice(Some("webcam"), None, using),
+            Some(DeviceNotice::Restored)
+        );
+        // Nothing changed.
+        assert_eq!(device_notice(None, None, using), None);
+    }
+
+    #[test]
+    fn the_notice_serializes_as_the_overlay_expects() {
+        let json = serde_json::to_value(DeviceNotice::Fallback {
+            wanted: "w".into(),
+            using: "u".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "fallback", "wanted": "w", "using": "u"})
+        );
+        assert_eq!(
+            serde_json::to_value(DeviceNotice::NoMicrophone).unwrap(),
+            serde_json::json!({"kind": "no_microphone"})
+        );
+    }
+
+    #[test]
+    fn a_returned_preferred_device_reopens_once() {
+        let capture = AudioCapture::new(16_000);
+        *capture.fallback_for.lock().unwrap() = Some("webcam".into());
+        // Missing when the worker fell back.
+        capture.preferred_seen.store(false, Ordering::SeqCst);
+        let reopen = |present| {
+            needs_reopen(
+                true,
+                false,
+                Some("webcam"),
+                Some("webcam"),
+                capture.preferred_returned(present),
+            )
+        };
+        assert!(!reopen(false));
+        assert!(reopen(true));
+        assert!(!reopen(true));
+    }
+
+    #[test]
+    fn a_listed_but_unopenable_device_is_retried_only_after_it_returns() {
+        let capture = AudioCapture::new(16_000);
+        *capture.fallback_for.lock().unwrap() = Some("webcam".into());
+        // Listed when the worker fell back (busy, A2DP-only): no retry loop.
+        capture.preferred_seen.store(true, Ordering::SeqCst);
+        assert!(!capture.preferred_returned(true));
+        assert!(!capture.preferred_returned(true));
+        // Unplugged, then back: one retry.
+        assert!(!capture.preferred_returned(false));
+        assert!(capture.preferred_returned(true));
+        assert!(!capture.preferred_returned(true));
+        // Not on a fallback: never.
+        *capture.fallback_for.lock().unwrap() = None;
+        assert!(!capture.preferred_returned(false));
+        assert!(!capture.preferred_returned(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_card_presence_is_read_from_the_card_list() {
+        let cards = " 1 [Generic        ]: HDA-Intel - HD-Audio Generic\n                      HD-Audio Generic at 0xfcb00000 irq 104\n 2 [U0x46d0x825     ]: USB-Audio - USB Device 0x46d:0x825\n";
+        let id = alsa_card_id("plughw:CARD=U0x46d0x825,DEV=0");
+        assert_eq!(id, Some("U0x46d0x825"));
+        assert!(alsa_card_ids(cards).any(|c| Some(c) == id));
+        assert!(!alsa_card_ids(" 1 [Generic        ]: HDA\n").any(|c| Some(c) == id));
+        assert_eq!(alsa_card_id("bluez_input.AA"), None);
+        assert_eq!(alsa_card_id("plughw:CARD=,DEV=0"), None);
     }
 
     #[test]

@@ -650,12 +650,18 @@ pub(crate) async fn do_start_recording(
 /// How often the overlay meter is refreshed while recording (25 Hz).
 const MIC_LEVEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
 
+/// Identifies the current meter loop (see `spawn_mic_level_feed`).
+static MIC_LEVEL_FEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Publish the input level to the overlay (`mic-level`, 0..=1) until the dictation
 /// releases the capture. Reads an atomic the worker updates; never blocks it.
 fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>>) {
     let Some(overlay) = app_handle.get_webview_window("overlay") else {
         return;
     };
+    // A session started within one tick of the previous one ending would otherwise
+    // keep the old loop alive next to the new one: only the latest feed runs.
+    let feed = MIC_LEVEL_FEED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         let started = std::time::Instant::now();
         // Bounded like the claim itself: a claim leaked by a dead caller must not
@@ -666,6 +672,9 @@ fn spawn_mic_level_feed(app_handle: &AppHandle, capture: Arc<Mutex<AudioCapture>
                 capture.session_in_flight().then(|| capture.level())
             };
             let Some(level) = level else { break };
+            if MIC_LEVEL_FEED.load(std::sync::atomic::Ordering::SeqCst) != feed {
+                break;
+            }
             let _ = overlay.emit("mic-level", level);
             tokio::time::sleep(MIC_LEVEL_INTERVAL).await;
         }

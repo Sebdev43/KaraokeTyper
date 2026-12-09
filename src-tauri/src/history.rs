@@ -63,18 +63,29 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 impl HistoryStore {
-    /// Load the store at `path`. A missing or unreadable file starts empty (and
-    /// enabled): the history is a convenience, never a reason to fail startup.
+    /// Load the store at `path`. A missing file starts empty and enabled (first
+    /// run). A file that exists but cannot be read starts empty and **disabled**:
+    /// it may hold the user's "off", which must not silently turn back on, and
+    /// nothing is written over it until the user flips the switch again.
     #[must_use]
     pub fn load(path: PathBuf) -> Self {
-        let data = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<HistoryFile>(&raw).ok())
-            .map(|mut file| {
-                file.entries.truncate(MAX_ENTRIES);
-                file
-            })
-            .unwrap_or_default();
+        let data = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HistoryFile::default(),
+            read => read
+                .ok()
+                .and_then(|raw| serde_json::from_str::<HistoryFile>(&raw).ok())
+                .map(|mut file| {
+                    file.entries.truncate(MAX_ENTRIES);
+                    file
+                })
+                .unwrap_or_else(|| {
+                    crate::dev_log!("[HISTORY] {} unreadable — history off", path.display());
+                    HistoryFile {
+                        enabled: false,
+                        ..HistoryFile::default()
+                    }
+                }),
+        };
         Self {
             path,
             data: Mutex::new(data),
@@ -262,7 +273,16 @@ mod tests {
     }
 
     #[test]
-    fn blank_text_is_not_recorded_and_a_corrupt_file_starts_empty() {
+    fn blank_text_is_not_recorded() {
+        let tmp = TempPath::new("blank");
+        let store = HistoryStore::load(tmp.0.clone());
+        assert!(store.view().enabled, "first run: on");
+        assert!(!store.add("   ", 0.0).unwrap());
+        assert!(store.view().entries.is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_file_turns_history_off_and_is_left_untouched() {
         let tmp = TempPath::new("corrupt");
         std::fs::create_dir_all(tmp.0.parent().unwrap()).unwrap();
         std::fs::write(&tmp.0, "{not json").unwrap();
@@ -270,10 +290,11 @@ mod tests {
         assert_eq!(
             store.view(),
             HistoryView {
-                enabled: true,
+                enabled: false,
                 entries: vec![]
             }
         );
-        assert!(!store.add("   ", 0.0).unwrap());
+        assert!(!store.add("dictated", 0.0).unwrap());
+        assert_eq!(std::fs::read_to_string(&tmp.0).unwrap(), "{not json");
     }
 }

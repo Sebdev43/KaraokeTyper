@@ -95,11 +95,19 @@ async fn run_effect(app_handle: &AppHandle, machine: &SharedMachine, effect: Eff
 /// Escape during a recording: stop the capture, drop the audio, back to idle.
 async fn discard_recording(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
-    let stop = state
-        .audio_capture
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stop_recording();
+    let stop = {
+        let capture = state
+            .audio_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The start failed before Escape was handled: it already released the
+        // capture and put its error on the overlay, which must stay readable.
+        if !capture.session_in_flight() {
+            crate::dev_log!("[SHORTCUT] Escape after a failed start — nothing to discard");
+            return;
+        }
+        capture.stop_recording()
+    };
     if let Ok(handle) = stop {
         // The reply is awaited so the worker is idle before the next session; the
         // samples are dropped unread.
@@ -226,6 +234,13 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
     // the paste keystroke. Prevents modifier interference: without this, xdotool
     // --clearmodifiers sees Ctrl as held → first char typed as Ctrl+L (eaten by terminal).
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // Escape is still honoured up to the paste itself (the text stays in history).
+    if abort_requested(app_handle) {
+        crate::dev_log!("[SHORTCUT] Dictation cancelled before the paste — not typed");
+        crate::emit_idle(app_handle, "Dictation cancelled");
+        crate::hide_overlay_animated(app_handle);
+        return;
+    }
 
     crate::dev_log!("[TIMING] T+{}ms: pasting text", t0.elapsed().as_millis());
     let settings = state.paste_settings();

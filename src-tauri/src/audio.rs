@@ -116,8 +116,6 @@ const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What the worker needs from its owner besides audio and commands.
 struct WorkerOptions {
-    /// While set, recorded samples are dropped (the start beep is playing).
-    suppress: Arc<AtomicBool>,
     /// Release the device after this long idle following a dictation.
     idle_close: Option<Duration>,
     /// Display level (0..=1, `f32` bits) of the last chunk recorded; 0 when idle.
@@ -287,9 +285,6 @@ pub struct AudioCapture {
     /// The device the live worker was opened on, so a device change that had to
     /// wait for a dictation to end is picked up at the next one.
     opened_device: Mutex<Option<String>>,
-    /// Set while the start beep plays: the worker drops what it records meanwhile,
-    /// so the beep never reaches the transcription.
-    suppress: Arc<AtomicBool>,
     /// Meter level published by the worker while recording (see `level`).
     level: Arc<AtomicU32>,
     /// Peak of the dictation in progress or just ended (see `session_peak`).
@@ -316,7 +311,6 @@ impl AudioCapture {
             stream_error: Arc::new(AtomicBool::new(false)),
             session_claimed_at: Mutex::new(None),
             opened_device: Mutex::new(None),
-            suppress: Arc::new(AtomicBool::new(false)),
             level: Arc::new(AtomicU32::new(0)),
             peak: Arc::new(AtomicU32::new(NO_PEAK)),
             fallback_for: Arc::new(Mutex::new(None)),
@@ -469,7 +463,6 @@ impl AudioCapture {
         // itself, between commands, so a Start can never race the close.
         let is_bt = device_name.is_some_and(|n| n.starts_with("bluez_input."));
         let options = WorkerOptions {
-            suppress: Arc::clone(&self.suppress),
             idle_close: is_bt.then_some(BT_IDLE_CLOSE),
             level: Arc::clone(&self.level),
             peak: Arc::clone(&self.peak),
@@ -651,7 +644,6 @@ impl AudioCapture {
     /// The returned receiver gets `()` once the first real sample of this dictation
     /// is captured; it disconnects if the worker stops or dies before that.
     pub fn start_recording(&self) -> Result<mpsc::Receiver<()>, String> {
-        self.suppress.store(false, Ordering::SeqCst);
         let tx = self.cmd_tx.as_ref().ok_or("Audio worker not running")?;
         let (ready_tx, ready_rx) = mpsc::channel();
         tx.send(Cmd::Start(ready_tx))
@@ -659,11 +651,6 @@ impl AudioCapture {
 
         crate::dev_log!("[AUDIO/CPAL] Start command sent to worker");
         Ok(ready_rx)
-    }
-
-    /// Drop (or stop dropping) what the worker records: covers the start beep.
-    pub fn set_suppressed(&self, suppressed: bool) {
-        self.suppress.store(suppressed, Ordering::SeqCst);
     }
 
     /// Send a Stop command to the worker. Returns a `StopHandle` to wait for results.
@@ -679,7 +666,6 @@ impl AudioCapture {
         tx.send(Cmd::Stop(reply_tx))
             .map_err(|_| "Audio worker channel closed".to_string())?;
 
-        self.suppress.store(false, Ordering::SeqCst);
         Ok(StopHandle { reply_rx })
     }
 }
@@ -814,9 +800,7 @@ fn run_worker(
                     let level = display_level(rms(samples));
                     options.level.store(level.to_bits(), Ordering::Relaxed);
                 }
-                if !options.suppress.load(Ordering::SeqCst) {
-                    process_audio(samples, &vad, &mut frame_accumulator, &mut audio_buffer);
-                }
+                process_audio(samples, &vad, &mut frame_accumulator, &mut audio_buffer);
             } else if pre_roll_capacity > 0 {
                 // Not recording: keep the last PRE_ROLL_MS of audio as pre-roll.
                 for &s in samples.iter() {
@@ -1356,16 +1340,15 @@ mod tests {
 
     impl WorkerUnderTest {
         fn spawn() -> Self {
-            Self::spawn_with(Arc::new(AtomicBool::new(false)), None)
+            Self::spawn_with(None)
         }
 
-        fn spawn_with(suppress: Arc<AtomicBool>, idle_close: Option<Duration>) -> Self {
+        fn spawn_with(idle_close: Option<Duration>) -> Self {
             let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity(16_000));
             let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
             let vad = Arc::new(Mutex::new(None));
             let overrun = Arc::new(AtomicU64::new(0));
             let options = WorkerOptions {
-                suppress,
                 idle_close,
                 level: Arc::new(AtomicU32::new(0)),
                 peak: Arc::new(AtomicU32::new(NO_PEAK)),
@@ -1400,18 +1383,6 @@ mod tests {
                 rest.is_empty(),
                 "test ring must take the whole feed — worker not draining?"
             );
-        }
-
-        /// Block until the worker has taken everything fed so far and finished that
-        /// pass (it commits the ring before processing), so a test can flip shared
-        /// flags knowing which samples saw which value.
-        fn wait_drained(&self) {
-            let deadline = Instant::now() + SLACK;
-            while self.producer.slots() < self.producer.buffer().capacity() {
-                assert!(Instant::now() < deadline, "worker did not drain the ring");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            std::thread::sleep(RING_POLL_INTERVAL * 2);
         }
 
         fn exits_within(&self, timeout: Duration) -> bool {
@@ -2028,36 +1999,12 @@ mod tests {
         assert!(STOP_REPLY_TIMEOUT > STARTUP_STREAM_TIMEOUT);
     }
 
-    #[test]
-    fn suppressed_audio_stays_out_of_the_dictation() {
-        let suppress = Arc::new(AtomicBool::new(false));
-        let mut worker = WorkerUnderTest::spawn_with(Arc::clone(&suppress), None);
-        let ready = worker.start();
-        std::thread::sleep(RING_POLL_INTERVAL * 5);
-        worker.feed(&[0.1; 160]);
-        ready.recv_timeout(SLACK).expect("ready");
-        worker.wait_drained();
-        suppress.store(true, Ordering::SeqCst);
-        worker.feed(&[0.9; 320]); // the beep
-        worker.wait_drained();
-        suppress.store(false, Ordering::SeqCst);
-        worker.feed(&[0.2; 160]); // the tail: Stop itself must collect it
-        let samples = worker.stop();
-        assert!(
-            !samples.contains(&0.9),
-            "the beep must not reach the transcription"
-        );
-        assert_eq!(samples.len(), 320, "speech around the beep is kept");
-        worker.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
-        worker.handle.join().expect("worker panicked");
-    }
-
     /// The auto-close is decided by the worker between commands, so a Start that
     /// arrives before the delay keeps the stream (no outside thread racing it).
     #[test]
     fn idle_close_releases_after_the_delay_and_a_new_start_cancels_it() {
         let idle = Duration::from_millis(400);
-        let mut worker = WorkerUnderTest::spawn_with(Arc::new(AtomicBool::new(false)), Some(idle));
+        let mut worker = WorkerUnderTest::spawn_with(Some(idle));
         let _r = worker.start();
         std::thread::sleep(RING_POLL_INTERVAL * 5);
         worker.feed_silence();

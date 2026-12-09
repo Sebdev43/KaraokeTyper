@@ -13,16 +13,13 @@ import {
   Info,
   Keyboard,
   Languages,
-  Maximize2,
   Mic,
-  Minimize2,
   Monitor,
   RefreshCw,
   Settings,
   SpellCheck,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -919,23 +916,6 @@ function SettingsWindow() {
     (m) => m.engine_type === "parakeet" && m.installed,
   );
 
-  const handleMinimize = async () => {
-    await getCurrentWindow().minimize();
-  };
-
-  const handleMaximize = async () => {
-    const win = getCurrentWindow();
-    if (await win.isMaximized()) {
-      await win.unmaximize();
-    } else {
-      await win.maximize();
-    }
-  };
-
-  const handleClose = async () => {
-    await handleCancel();
-  };
-
   // Ctrl+S saves, Escape cancels, unless a capture or an open menu owns the key.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -956,46 +936,6 @@ function SettingsWindow() {
 
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-background">
-      {/* Custom Titlebar - needed for Wayland compatibility */}
-      <div
-        data-tauri-drag-region
-        className="flex-none flex items-center justify-between h-10 px-3 border-b border-border bg-muted/50 select-none"
-      >
-        <div data-tauri-drag-region className="flex items-center gap-2">
-          <Settings className="h-4 w-4 text-primary" />
-          <h1 className="text-sm font-medium">{t.window.title}</h1>
-        </div>
-        <div className="flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-muted"
-            onClick={handleMinimize}
-            aria-label={t.window.minimize}
-          >
-            <Minimize2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-muted"
-            onClick={handleMaximize}
-            aria-label={t.window.maximize}
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 hover:bg-destructive hover:text-destructive-foreground"
-            onClick={handleClose}
-            aria-label={t.window.closeWithoutSaving}
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      </div>
-
       {/* Sidebar + Content */}
       <div className="flex flex-1 min-h-0">
         {/* Sidebar Navigation */}

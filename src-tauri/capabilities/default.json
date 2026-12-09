@@ -20,7 +20,6 @@
     "core:window:allow-is-fullscreen",
     "core:window:allow-set-size",
     "core:window:allow-center",
-    "core:window:allow-start-dragging",
     "global-shortcut:allow-register",
     "global-shortcut:allow-register-all",
     "global-shortcut:allow-unregister",

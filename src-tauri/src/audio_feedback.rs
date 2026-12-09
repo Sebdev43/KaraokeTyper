@@ -7,12 +7,8 @@ static STOP_SOUND: &[u8] = include_bytes!("../resources/sounds/stop.wav");
 // Guard: only one sound at a time to prevent thread accumulation
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
-/// Play the start beep and return once it has finished, so the caller knows when
-/// the microphone stops hearing it.
-pub fn play_start_sound_blocking(volume: f32) {
-    if let Err(e) = play_sound_blocking(START_SOUND, volume) {
-        crate::dev_log!("[AUDIO_FEEDBACK] Playback error: {}", e);
-    }
+pub fn play_start_sound(volume: f32) {
+    play_embedded_sound(START_SOUND, volume);
 }
 
 pub fn play_stop_sound(volume: f32) {

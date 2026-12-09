@@ -63,6 +63,23 @@ impl SttEngine {
         })
     }
 
+    /// A one-off Whisper engine for re-running a dictation Parakeet answered in
+    /// the wrong language, when Parakeet is the primary engine (so no Whisper slot
+    /// exists). `None` when no Whisper model is installed.
+    fn whisper_for_language_fallback(config: &AppConfig) -> Option<Result<Self, String>> {
+        let path = model_downloader::installed_model_path_for(EngineType::Whisper)?;
+        let gpu = stt::GpuChoice {
+            use_gpu: config.use_gpu && !stt::gpu_health::is_gpu_disabled_by_failures(),
+            device_index: config.gpu_device_index,
+        };
+        Some(
+            load_engine(EngineType::Whisper, &path, gpu).map(|engine| Self {
+                engine,
+                language: config.language.clone(),
+            }),
+        )
+    }
+
     pub fn transcribe(
         &mut self,
         audio_data: &[f32],
@@ -392,10 +409,38 @@ impl EngineSlots {
             engine.transcribe(&padded_audio, prompt_for_whisper.as_deref())
         }));
 
+        let used = match lane {
+            SttLane::FastParakeet => EngineType::Parakeet,
+            SttLane::Primary => lock(config).stt_backend,
+        };
         match outcome {
             Ok(result) => {
                 self.put_back(lane, engine, config);
-                result
+                let text = result?;
+                let language = lock(config).language.clone();
+                if !needs_whisper_recheck(used, &language, &text) {
+                    return Ok(text);
+                }
+                crate::dev_log!(
+                    "[STT] Parakeet answered in English for pinned '{}' — re-running on Whisper",
+                    language
+                );
+                match self.whisper_recheck(
+                    lane,
+                    config,
+                    &padded_audio,
+                    prompt_for_whisper.as_deref(),
+                ) {
+                    Some(Ok(redone)) => Ok(redone),
+                    Some(Err(e)) => {
+                        crate::dev_log!("[STT] Whisper re-run failed ({}) — keeping Parakeet", e);
+                        Ok(text)
+                    }
+                    None => {
+                        crate::dev_log!("[STT] No Whisper model installed — keeping Parakeet");
+                        Ok(text)
+                    }
+                }
             }
             Err(_) => {
                 crate::dev_log!(
@@ -404,6 +449,35 @@ impl EngineSlots {
                 Err("Transcription failed (engine crashed). It has been reset and will reload on the next attempt.".to_string())
             }
         }
+    }
+
+    /// Re-run `audio` on Whisper, told the language. Through the primary slot when
+    /// Parakeet was the fast lane (the primary is then Whisper), else on a one-off
+    /// Whisper engine. Caller holds `INFERENCE_GUARD`.
+    fn whisper_recheck(
+        &self,
+        lane: SttLane,
+        config: &Mutex<AppConfig>,
+        audio: &[f32],
+        prompt: Option<&str>,
+    ) -> Option<Result<String, String>> {
+        let run = |engine: &mut SttEngine| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.transcribe(audio, prompt)
+            }))
+            .unwrap_or_else(|_| Err("Whisper re-run panicked".to_string()))
+        };
+        if lane == SttLane::FastParakeet {
+            let mut engine = match self.take_or_load(SttLane::Primary, config) {
+                Ok(engine) => engine,
+                Err(e) => return Some(Err(e)),
+            };
+            let result = run(&mut engine);
+            self.put_back(SttLane::Primary, engine, config);
+            return Some(result);
+        }
+        let snapshot = lock(config).clone();
+        Some(SttEngine::whisper_for_language_fallback(&snapshot)?.and_then(|mut e| run(&mut e)))
     }
 
     /// Take the lane's engine out of its slot, loading it first if the slot is empty.
@@ -439,9 +513,35 @@ impl EngineSlots {
     }
 }
 
+/// Whether a transcription must be re-run on Whisper: only Parakeet ignores the
+/// language, and only an English answer to a pinned non-English language is
+/// caught (see `stt::language_guard`).
+fn needs_whisper_recheck(used: EngineType, language: &str, text: &str) -> bool {
+    used == EngineType::Parakeet && stt::language_guard::english_instead_of(language, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_parakeet_answering_in_the_wrong_language_is_rechecked() {
+        let english = "I think that we should send the report to the team";
+        assert!(needs_whisper_recheck(EngineType::Parakeet, "fr", english));
+        // Whisper was told the language; nothing to redo.
+        assert!(!needs_whisper_recheck(EngineType::Whisper, "fr", english));
+        // Detection mode: English is a legitimate answer.
+        assert!(!needs_whisper_recheck(
+            EngineType::Parakeet,
+            "auto",
+            english
+        ));
+        assert!(!needs_whisper_recheck(
+            EngineType::Parakeet,
+            "fr",
+            "je pense qu'il faut envoyer le rapport à l'équipe"
+        ));
+    }
 
     /// Runs the real pass under the real locks. It only covers the branch that
     /// needs no model on disk — the machine's own catalogue decides the others, so

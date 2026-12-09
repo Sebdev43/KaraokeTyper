@@ -300,7 +300,7 @@ fn save_debug_wav(audio_data: &[f32], path: &std::path::PathBuf) -> Result<(), S
 #[specta::specta]
 async fn init_stt(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let config = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         config.clone()
     };
 
@@ -377,7 +377,7 @@ async fn init_stt(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let device_name = {
-            let config = state.config.lock().unwrap();
+            let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
             config.audio_device_name.clone()
         };
         dev_log!("[AUDIO] Spawning audio worker (pre-open)...");
@@ -413,7 +413,7 @@ async fn check_ollama_status(
     state: State<'_, AppState>,
 ) -> Result<ollama_client::OllamaStatus, String> {
     let (url, model, enabled) = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             cfg.ollama_url
                 .clone()
@@ -463,23 +463,8 @@ pub(crate) async fn do_start_recording(
         t0.elapsed().as_millis()
     );
 
-    let activation = state
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .shortcut_activation;
-    app_handle
-        .emit(
-            "status-changed",
-            StatusEvent {
-                status: "recording".to_string(),
-                message: recording_status_message(activation).to_string(),
-            },
-        )
-        .ok();
-
     // Open worker if not already running, then send Start command
-    {
+    let ready = {
         let mut capture = state
             .audio_capture
             .lock()
@@ -527,26 +512,130 @@ pub(crate) async fn do_start_recording(
         }
 
         // Send Start command — queued in channel, processed after stream is ready
-        if let Err(e) = capture.start_recording() {
-            capture.end_session();
-            return Err(e);
+        match capture.start_recording() {
+            Ok(ready) => ready,
+            Err(e) => {
+                capture.end_session();
+                return Err(e);
+            }
         }
-    }
-
-    // Play start sound (non-blocking, in separate thread)
-    {
-        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        if cfg.audio_feedback_enabled {
-            let vol = cfg.audio_feedback_volume;
-            audio_feedback::play_start_sound(vol);
-        }
-    }
+    };
 
     dev_log!(
-        "[TIMING] T+{}ms: Start command sent",
+        "[TIMING] T+{}ms: Start command sent, waiting for the microphone",
         t0.elapsed().as_millis()
     );
+
+    // "Recording" is only said once the mic delivers: before that, words spoken
+    // after the cue would be lost on a cold (ALSA/Bluetooth) stream.
+    let mut ready_rx = ready;
+    let mut reopened = false;
+    loop {
+        let outcome = tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(audio::STARTUP_STREAM_TIMEOUT)
+        })
+        .await
+        .unwrap_or(Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        let Err(failure) = outcome else { break };
+
+        let mut capture = state
+            .audio_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !capture.session_in_flight() {
+            // Stopped before the mic delivered: the stop path owns the outcome.
+            return Err("Recording stopped before the microphone started".to_string());
+        }
+        // Disconnected while still claimed: the worker exited (idle close or a
+        // lost device) just as the Start was queued. Reopen once.
+        if failure == std::sync::mpsc::RecvTimeoutError::Disconnected && !reopened {
+            reopened = true;
+            dev_log!("[AUDIO] Worker exited under a queued Start — reopening");
+            let device_name = state
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audio_device_name
+                .clone();
+            let restarted = capture
+                .open_stream(device_name.as_deref())
+                .and_then(|()| capture.try_begin_session())
+                .and_then(|()| capture.start_recording());
+            match restarted {
+                Ok(rx) => {
+                    ready_rx = rx;
+                    continue;
+                }
+                Err(e) => {
+                    capture.end_session();
+                    drop(capture);
+                    emit_idle(&app_handle, "Microphone did not start");
+                    return Err(e);
+                }
+            }
+        }
+        capture.end_session();
+        drop(capture);
+        emit_idle(&app_handle, "Microphone did not start");
+        return Err("Microphone did not deliver audio in time".to_string());
+    }
+    dev_log!("[TIMING] T+{}ms: microphone live", t0.elapsed().as_millis());
+
+    let (activation, feedback) = {
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            cfg.shortcut_activation,
+            cfg.audio_feedback_enabled
+                .then_some(cfg.audio_feedback_volume),
+        )
+    };
+    app_handle
+        .emit(
+            "status-changed",
+            StatusEvent {
+                status: "recording".to_string(),
+                message: recording_status_message(activation).to_string(),
+            },
+        )
+        .ok();
+
+    // The beep is played after the mic is live, with capture suppressed so it
+    // never reaches the transcription.
+    if let Some(vol) = feedback {
+        let capture = Arc::clone(&state.audio_capture);
+        set_capture_suppressed(&capture, true);
+        let _ = tokio::task::spawn_blocking(move || {
+            audio_feedback::play_start_sound_blocking(vol);
+            // Covers the poll interval and the resampler delay: the beep's tail is
+            // still on its way through the worker when playback returns.
+            std::thread::sleep(BEEP_TAIL_GUARD);
+            set_capture_suppressed(&capture, false);
+        })
+        .await;
+    }
     Ok(())
+}
+
+/// Margin kept suppressed after the start beep ends (see `do_start_recording`).
+const BEEP_TAIL_GUARD: std::time::Duration = std::time::Duration::from_millis(60);
+
+fn set_capture_suppressed(capture: &Mutex<AudioCapture>, suppressed: bool) {
+    capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_suppressed(suppressed);
+}
+
+fn emit_idle(app_handle: &AppHandle, message: &str) {
+    app_handle
+        .emit(
+            "status-changed",
+            StatusEvent {
+                status: "idle".to_string(),
+                message: message.to_string(),
+            },
+        )
+        .ok();
 }
 
 #[tauri::command]
@@ -565,6 +654,40 @@ async fn stop_recording(
 /// No race condition — the worker processes Start before Stop (channel ordering).
 pub(crate) async fn do_stop_recording(
     app_handle: AppHandle,
+    state: &State<'_, AppState>,
+) -> Result<String, String> {
+    // Whatever fails below, the UI must leave "processing".
+    let result = stop_and_transcribe(&app_handle, state).await;
+    if let Err(e) = &result {
+        emit_idle(&app_handle, e);
+    }
+    result
+}
+
+/// Upper bound on one transcription: generous for a slow CPU (several times
+/// real time) but finite, so a wedged engine cannot hold the app in Processing.
+fn transcription_timeout(duration_secs: f32) -> std::time::Duration {
+    let audio = if duration_secs.is_nan() {
+        0.0
+    } else {
+        duration_secs.clamp(0.0, 3_600.0)
+    };
+    std::time::Duration::from_secs(60) + std::time::Duration::from_secs_f32(audio * 4.0)
+}
+
+/// Run `fut` with a deadline, turning the timeout into an error naming `what`.
+pub(crate) async fn with_deadline<T>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("{what} timed out after {}s", limit.as_secs())))
+}
+
+async fn stop_and_transcribe(
+    app_handle: &AppHandle,
     state: &State<'_, AppState>,
 ) -> Result<String, String> {
     // Get t0 from AppState for timing
@@ -590,7 +713,7 @@ pub(crate) async fn do_stop_recording(
 
     // Play stop sound (non-blocking, in separate thread)
     {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         if cfg.audio_feedback_enabled {
             let vol = cfg.audio_feedback_volume;
             audio_feedback::play_stop_sound(vol);
@@ -611,8 +734,10 @@ pub(crate) async fn do_stop_recording(
             .unwrap_or_else(|e| e.into_inner());
         capture.stop_recording()?
     };
-    // Mutex is released — now block waiting for the worker's reply
-    let audio_data = stop_handle.wait()?;
+    // Mutex is released — wait for the worker's reply off the async runtime.
+    let audio_data = tokio::task::spawn_blocking(move || stop_handle.wait())
+        .await
+        .map_err(|e| format!("Audio stop task panicked: {e}"))??;
 
     // Raw capture length is what the hybrid routing compares against the threshold;
     // the padding added below is silence and must not count.
@@ -641,16 +766,7 @@ pub(crate) async fn do_stop_recording(
     }
 
     if audio_data.is_empty() {
-        app_handle
-            .emit(
-                "status-changed",
-                StatusEvent {
-                    status: "idle".to_string(),
-                    message: "No audio captured".to_string(),
-                },
-            )
-            .ok();
-        return Err("No audio data captured".to_string());
+        return Err("No audio captured".to_string());
     }
 
     dev_log!(
@@ -694,7 +810,7 @@ pub(crate) async fn do_stop_recording(
 
     // Read text processing config before entering spawn_blocking
     let (custom_words, custom_words_threshold, filler_removal, stutter_collapse) = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             cfg.custom_words.clone(),
             cfg.custom_words_threshold,
@@ -705,7 +821,11 @@ pub(crate) async fn do_stop_recording(
 
     // Build initial_prompt from custom words to bias Whisper recognition
     let initial_prompt = text_processing::build_initial_prompt(&custom_words, {
-        &state.config.lock().unwrap().language
+        &state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .language
     });
 
     let prompt_for_whisper = if initial_prompt.is_empty() {
@@ -713,9 +833,12 @@ pub(crate) async fn do_stop_recording(
     } else {
         Some(initial_prompt.clone())
     };
-    let transcription = state
-        .transcribe(duration_secs, padded_audio, prompt_for_whisper)
-        .await?;
+    let transcription = with_deadline(
+        "Transcription",
+        transcription_timeout(duration_secs),
+        state.transcribe(duration_secs, padded_audio, prompt_for_whisper),
+    )
+    .await?;
 
     // Update activity again after transcription
     update_stt_activity(state);
@@ -748,7 +871,7 @@ pub(crate) async fn do_stop_recording(
     // Optional Ollama post-processing for spelling/grammar correction
     let final_text = {
         let (ollama_enabled, ollama_url, ollama_model, language) = {
-            let cfg = state.config.lock().unwrap();
+            let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
             (
                 cfg.ollama_enabled,
                 cfg.ollama_url
@@ -1112,7 +1235,7 @@ fn recording_status_message(mode: ShortcutActivation) -> &'static str {
 #[tauri::command]
 #[specta::specta]
 async fn load_settings(state: State<'_, AppState>) -> Result<AppConfig, String> {
-    let config = state.config.lock().unwrap();
+    let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
     Ok(config.clone())
 }
 
@@ -1133,7 +1256,7 @@ async fn save_settings(
         old_backend,
         old_ui_language,
     ) = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             config.shortcut.clone(),
             config.audio_device_name.clone(),
@@ -1149,7 +1272,7 @@ async fn save_settings(
     new_config.save()?;
 
     {
-        let mut config = state.config.lock().unwrap();
+        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         *config = new_config.clone();
     }
 
@@ -1329,7 +1452,7 @@ async fn transcribe_audio(
 
     // Build initial_prompt from custom words
     let initial_prompt = {
-        let cfg = state.config.lock().unwrap();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         text_processing::build_initial_prompt(&cfg.custom_words, &cfg.language)
     };
     let prompt_for_whisper = if initial_prompt.is_empty() {
@@ -1338,9 +1461,12 @@ async fn transcribe_audio(
         Some(initial_prompt)
     };
 
-    let transcription = state
-        .transcribe(duration_secs, padded_audio, prompt_for_whisper)
-        .await?;
+    let transcription = with_deadline(
+        "Transcription",
+        transcription_timeout(duration_secs),
+        state.transcribe(duration_secs, padded_audio, prompt_for_whisper),
+    )
+    .await?;
 
     dev_log!("[TRANSCRIBE] Result: '{}'", transcription);
 
@@ -1589,7 +1715,7 @@ async fn download_model(
         .find(|m| m.name == model_name)
         .map(|m| m.engine_type);
     let same_backend = {
-        let config = state.config.lock().unwrap();
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         downloaded_backend == Some(config.stt_backend)
     };
     if !same_backend {
@@ -1603,13 +1729,17 @@ async fn download_model(
 
     // Update config to use the new model and reinit
     {
-        let mut config = state.config.lock().unwrap();
+        let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
         config.model = model_name.clone();
         config.model_path = None; // Clear any stale model_path
     }
 
     // Reinitialize STT engine (release-then-load, see `EngineSlots::replace_primary`)
-    let config = state.config.lock().unwrap().clone();
+    let config = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if reload_primary_engine(&state.engines, config).await {
         app_handle
             .emit(
@@ -1855,7 +1985,7 @@ pub fn run() {
             // Before anything builds a label or reports an error: the backend's own
             // strings are picked from a process-wide language, and the stored
             // setting has to replace the compiled-in default first.
-            i18n::set_current(app.state::<AppState>().config.lock().unwrap().ui_language);
+            i18n::set_current(app.state::<AppState>().config.lock().unwrap_or_else(|e| e.into_inner()).ui_language);
 
             // Create overlay window programmatically (like Handy)
             // Not in tauri.conf.json — gives full control over window properties
@@ -1930,7 +2060,7 @@ pub fn run() {
 
             let shortcut = {
                 let state = app.state::<AppState>();
-                let config = state.config.lock().unwrap();
+                let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
                 config.shortcut.clone()
             };
 
@@ -2051,6 +2181,28 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_timeout_scales_with_the_audio_and_is_finite() {
+        use std::time::Duration;
+        assert_eq!(transcription_timeout(0.0), Duration::from_secs(60));
+        assert_eq!(transcription_timeout(30.0), Duration::from_secs(180));
+        assert_eq!(transcription_timeout(f32::NAN), Duration::from_secs(60));
+        assert!(transcription_timeout(f32::INFINITY) <= Duration::from_secs(60 + 4 * 3_600));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_step_times_out_into_an_error() {
+        let r: Result<(), String> = with_deadline(
+            "Transcription",
+            std::time::Duration::from_millis(20),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(r, Err("Transcription timed out after 0s".to_string()));
+        let ok = with_deadline("x", std::time::Duration::from_secs(1), async { Ok(7) }).await;
+        assert_eq!(ok, Ok(7));
+    }
 
     #[test]
     fn recording_status_message_matches_the_activation_mode() {

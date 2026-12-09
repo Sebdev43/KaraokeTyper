@@ -156,7 +156,16 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     crate::dev_log!("[TIMING] T+{}ms: pasting text", t0.elapsed().as_millis());
-    let pasted = crate::do_type_text(transcription, app_handle, state.paste_settings()).await;
+    let settings = state.paste_settings();
+    let limit = typing_timeout(transcription.chars().count(), settings.key_delay_ms);
+    // Bounded: a wedged paste tool (xdotool waiting on a display) must not keep the
+    // shortcut machine in Processing for good.
+    let pasted = crate::with_deadline(
+        "Typing",
+        limit,
+        crate::do_type_text(transcription, app_handle, settings),
+    )
+    .await;
     if !hide_before_paste {
         crate::hide_overlay_animated(app_handle);
     }
@@ -170,5 +179,24 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
             t0.elapsed().as_millis(),
             e
         ),
+    }
+}
+
+/// Upper bound on pasting `chars` characters: a fixed allowance for the paste tool
+/// plus twice the per-key delay, for the typing fallback.
+fn typing_timeout(chars: usize, key_delay_ms: u32) -> Duration {
+    let per_key = u64::from(key_delay_ms).saturating_mul(2);
+    Duration::from_secs(15) + Duration::from_millis(per_key.saturating_mul(chars as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_timeout_grows_with_the_text_and_stays_finite() {
+        assert_eq!(typing_timeout(0, 10), Duration::from_secs(15));
+        assert_eq!(typing_timeout(1_000, 10), Duration::from_secs(35));
+        assert!(typing_timeout(usize::MAX, u32::MAX) >= Duration::from_secs(15));
     }
 }

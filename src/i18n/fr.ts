@@ -90,10 +90,11 @@ export const fr = {
     backend: "Moteur STT (auto-hébergé)",
     backendWhisper: "Whisper · généraliste, 99 langues",
     backendParakeet: "Parakeet V3 · FR + 24 langues UE, très précis (recommandé)",
+    backendCanary: "Canary · FR/EN/DE/ES (180M Flash) ou 25 langues UE (1B v2), langue à choisir",
     backendSenseVoice: "SenseVoice · multilingue (FR/EN/ES/DE), bientôt",
     backendMoonshine: "Moonshine · ultra-léger (EN), bientôt",
     backendHelp:
-      "100 % local. Parakeet V3 auto-détecte la langue dans son set de 25. Whisper accepte une langue explicite.",
+      "100 % local. Parakeet V3 auto-détecte la langue dans son set de 25. Whisper et Canary acceptent une langue explicite ; en « auto », Canary prend la langue de l'interface.",
     activeModel: "Modèle actif",
     comingSoonSuffix: " (bientôt)",
     notInstalledSuffix: " (Non installé)",

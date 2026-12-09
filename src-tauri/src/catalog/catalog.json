@@ -53,6 +53,39 @@
     ],
     "anglais": [
       "en"
+    ],
+    "canary-flash": [
+      "fr",
+      "en",
+      "de",
+      "es"
+    ],
+    "canary-1b-v2": [
+      "bg",
+      "cs",
+      "da",
+      "de",
+      "el",
+      "en",
+      "es",
+      "et",
+      "fi",
+      "fr",
+      "hr",
+      "hu",
+      "it",
+      "lt",
+      "lv",
+      "mt",
+      "nl",
+      "pl",
+      "pt",
+      "ro",
+      "ru",
+      "sk",
+      "sl",
+      "sv",
+      "uk"
     ]
   },
   "models": [
@@ -191,6 +224,88 @@
           "filename": "decoder_joint-model.int8.onnx",
           "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/decoder_joint-model.int8.onnx",
           "sha256": "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"
+        },
+        {
+          "filename": "nemo128.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx",
+          "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+        }
+      ]
+    },
+    {
+      "name": "canary-180m-flash",
+      "display_name": "Canary 180M Flash",
+      "description": "204 Mo • français, anglais, allemand, espagnol • CPU, très rapide • langue à choisir",
+      "description_en": "204 MB • French, English, German, Spanish • CPU, very fast • pick the language",
+      "engine_type": "canary",
+      "is_directory": true,
+      "size_mb": 204,
+      "languages": "canary-flash",
+      "is_recommended": false,
+      "accuracy_score": 0.75,
+      "speed_score": 0.85,
+      "coming_soon": false,
+      "files": [
+        {
+          "filename": "config.json",
+          "url": "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/config.json",
+          "sha256": "f90ace8e35326dcd47c7330b230644fa0835083ed1e89e2f59aa08ba10d74f54"
+        },
+        {
+          "filename": "vocab.txt",
+          "url": "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/vocab.txt",
+          "sha256": "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"
+        },
+        {
+          "filename": "encoder-model.int8.onnx",
+          "url": "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/encoder-model.int8.onnx",
+          "sha256": "996d1c89e6cbc891a7c88bf410884c178ffa474f7b13084522ac74a5e144cc81"
+        },
+        {
+          "filename": "decoder-model.int8.onnx",
+          "url": "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/decoder-model.int8.onnx",
+          "sha256": "9dd9c447872088c912e916d73751f9621a54085d5bc46788454fe904db51a914"
+        },
+        {
+          "filename": "nemo128.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx",
+          "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+        }
+      ]
+    },
+    {
+      "name": "canary-1b-v2",
+      "display_name": "Canary 1B v2",
+      "description": "982 Mo • 25 langues UE dont français • CPU, précis • langue à choisir",
+      "description_en": "982 MB • 25 EU languages • CPU, accurate • pick the language",
+      "engine_type": "canary",
+      "is_directory": true,
+      "size_mb": 982,
+      "languages": "canary-1b-v2",
+      "is_recommended": false,
+      "accuracy_score": 0.85,
+      "speed_score": 0.7,
+      "coming_soon": false,
+      "files": [
+        {
+          "filename": "config.json",
+          "url": "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/config.json",
+          "sha256": "f90ace8e35326dcd47c7330b230644fa0835083ed1e89e2f59aa08ba10d74f54"
+        },
+        {
+          "filename": "vocab.txt",
+          "url": "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/vocab.txt",
+          "sha256": "2c9efe6104fd29522ea27ce0e3aef5d37c690af4e5a4232e643e23ca403ffea3"
+        },
+        {
+          "filename": "encoder-model.int8.onnx",
+          "url": "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/encoder-model.int8.onnx",
+          "sha256": "6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1"
+        },
+        {
+          "filename": "decoder-model.int8.onnx",
+          "url": "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/decoder-model.int8.onnx",
+          "sha256": "52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf"
         },
         {
           "filename": "nemo128.onnx",

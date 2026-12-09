@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn the_shipped_catalog_is_valid() {
         let models = parse(CATALOG_JSON).expect("the shipped catalog.json must be valid");
-        assert_eq!(models.len(), 9, "model count changed unexpectedly");
+        assert_eq!(models.len(), 11, "model count changed unexpectedly");
     }
 
     /// Every Whisper download verifies against these. They come from the published

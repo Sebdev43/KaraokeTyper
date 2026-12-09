@@ -49,6 +49,7 @@ mod shortcut_activation;
 mod shortcut_session;
 mod stt;
 mod text_processing;
+mod tray_language;
 mod updater;
 mod vad;
 
@@ -831,6 +832,21 @@ async fn stop_and_transcribe(
         }
     }
 
+    // Checked before the emptiness test: the VAD drops digital silence, so a muted
+    // microphone would otherwise read as a generic "no audio".
+    let peak = state
+        .audio_capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_peak();
+    if audio::is_digital_silence(peak) {
+        dev_log!("[AUDIO] The microphone sent only digital silence — nothing to transcribe");
+        app_handle
+            .emit("mic-silent", audio::MicSilentEvent { duration_secs })
+            .ok();
+        return Err("No audio captured: the microphone sent only silence".to_string());
+    }
+
     if audio_data.is_empty() {
         return Err("No audio captured".to_string());
     }
@@ -1337,6 +1353,7 @@ async fn save_settings(
             let _ = tray.open_settings.set_text(i18n::msg::tray_settings());
             let _ = tray.quit.set_text(i18n::msg::tray_quit());
         }
+        tray_language::relabel(&app_handle);
         let _ = app_handle.emit("ui-language-changed", new_config.ui_language.code());
     }
 
@@ -1379,10 +1396,17 @@ async fn save_settings(
         }
     }
 
+    if old_language != new_config.language {
+        tray_language::sync(&app_handle, &new_config.language);
+    }
+
     // Re-init STT engine if backend, model, language, or GPU setting changed
     let stt_needs_reload = old_backend != new_config.stt_backend
         || old_model != new_config.model
         || old_language != new_config.language
+        // Canary on "auto" runs in the interface language (`engine_language`).
+        || (new_config.stt_backend == stt::EngineType::Canary
+            && old_ui_language != new_config.ui_language)
         || old_model_path != new_config.model_path
         || old_use_gpu != new_config.use_gpu;
     if stt_needs_reload {
@@ -2143,7 +2167,12 @@ pub fn run() {
             let quit_item =
                 MenuItem::with_id(app, "quit", i18n::msg::tray_quit(), true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&open_settings, &quit_item])?;
+            let spoken_language = {
+                let state = app.state::<AppState>();
+                let language = state.config.lock().unwrap_or_else(|e| e.into_inner()).language.clone();
+                tray_language::build(app.handle(), &language)?
+            };
+            let menu = Menu::with_items(app, &[&spoken_language, &open_settings, &quit_item])?;
 
             // Kept so switching language in Settings relabels the tray immediately:
             // the menu is built once at startup and never rebuilt, so without these
@@ -2169,7 +2198,11 @@ pub fn run() {
                         "quit" => {
                             app.exit(0);
                         }
-                        _ => {}
+                        id => {
+                            if let Some(code) = tray_language::code_from_menu_id(id) {
+                                tray_language::pick(app, code);
+                            }
+                        }
                     }
                 })
                 .build(app)?;

@@ -85,10 +85,12 @@ export const en: Dict = {
     backend: "STT engine (self-hosted)",
     backendWhisper: "Whisper · general purpose, 99 languages",
     backendParakeet: "Parakeet V3 · FR + 24 EU languages, very accurate (recommended)",
+    backendCanary:
+      "Canary · FR/EN/DE/ES (180M Flash) or 25 EU languages (1B v2), pick the language",
     backendSenseVoice: "SenseVoice · multilingual (FR/EN/ES/DE), coming soon",
     backendMoonshine: "Moonshine · ultra light (EN), coming soon",
     backendHelp:
-      "100% local. Parakeet V3 auto-detects the language within its set of 25. Whisper takes an explicit one.",
+      "100% local. Parakeet V3 auto-detects the language within its set of 25. Whisper and Canary take an explicit one; on “auto”, Canary uses the interface language.",
     activeModel: "Active model",
     comingSoonSuffix: " (coming soon)",
     notInstalledSuffix: " (not installed)",

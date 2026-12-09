@@ -4,6 +4,7 @@ use transcribe_cpp::{
     Backend, Model, ModelOptions, RunExtension, RunOptions, Session, WhisperRunOptions,
 };
 use transcribe_rs::onnx::{
+    canary::{CanaryModel, CanaryParams},
     parakeet::{ParakeetModel, ParakeetParams},
     Quantization,
 };
@@ -13,12 +14,58 @@ use super::types::EngineType;
 
 /// Unified handle for any loaded speech-to-text engine.
 ///
-/// Currently shipped: Whisper + Parakeet V3. SenseVoice / Moonshine variants
+/// Currently shipped: Whisper, Parakeet V3 and Canary. SenseVoice / Moonshine variants
 /// are kept as placeholders — they need their own Cargo features and have no
 /// French support so they're de-prioritized.
 pub enum LoadedEngine {
     Whisper(Session),
     Parakeet(ParakeetModel),
+    Canary {
+        model: CanaryModel,
+        /// Source languages this variant has prompt tokens for.
+        languages: &'static [&'static str],
+    },
+}
+
+/// Languages of Canary 180M Flash (and 1B Flash).
+const CANARY_FLASH_LANGUAGES: &[&str] = &["de", "en", "es", "fr"];
+/// Languages of Canary 1B v2.
+const CANARY_V2_LANGUAGES: &[&str] = &[
+    "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt",
+    "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
+];
+
+/// Which Canary variant a vocabulary belongs to, by its size — the rule
+/// transcribe-rs applies internally (`CanaryVariant::detect`), which it does not
+/// expose: Flash vocabularies are a few thousand tokens, v2's over sixteen thousand.
+fn canary_languages_for_vocab(vocab_lines: usize) -> &'static [&'static str] {
+    if vocab_lines < 10_000 {
+        CANARY_FLASH_LANGUAGES
+    } else {
+        CANARY_V2_LANGUAGES
+    }
+}
+
+/// The source language Canary is told. Canary cannot detect the language: an
+/// unset one silently means English, so `auto` is resolved by the caller (see
+/// `runtime::engine_language`) and anything still unresolved here falls back to
+/// English explicitly. A language the variant has no token for is refused with a
+/// message naming what it does support, instead of the decoder's cryptic
+/// "prompt token not found".
+fn canary_language(requested: &str, supported: &[&str]) -> Result<String, SttError> {
+    let code = requested.trim().to_ascii_lowercase();
+    if code.is_empty() || code == "auto" {
+        return Ok("en".to_string());
+    }
+    if supported.contains(&code.as_str()) {
+        Ok(code)
+    } else {
+        Err(SttError::TranscribeError(format!(
+            "canary: this model does not handle language '{code}' (it handles: {}). \
+             Pick one of those in Settings, or another model.",
+            supported.join(", ")
+        )))
+    }
 }
 
 impl LoadedEngine {
@@ -26,6 +73,7 @@ impl LoadedEngine {
         match self {
             Self::Whisper(_) => EngineType::Whisper,
             Self::Parakeet(_) => EngineType::Parakeet,
+            Self::Canary { .. } => EngineType::Canary,
         }
     }
 
@@ -33,6 +81,7 @@ impl LoadedEngine {
         match self {
             Self::Whisper(_) => "transcribe-cpp/whisper",
             Self::Parakeet(_) => "transcribe-rs/parakeet",
+            Self::Canary { .. } => "transcribe-rs/canary",
         }
     }
 }
@@ -102,6 +151,15 @@ pub fn load(
             let engine = ParakeetModel::load(model_path, &Quantization::Int8)
                 .map_err(|e| SttError::LoadError(format!("parakeet: {e}")))?;
             Ok(LoadedEngine::Parakeet(engine))
+        }
+        EngineType::Canary => {
+            // A directory like Parakeet's: nemo128.onnx, encoder/decoder int8, vocab.txt.
+            let vocab = std::fs::read_to_string(model_path.join("vocab.txt"))
+                .map_err(|e| SttError::LoadError(format!("canary vocab.txt: {e}")))?;
+            let languages = canary_languages_for_vocab(vocab.lines().count());
+            let model = CanaryModel::load(model_path, &Quantization::Int8)
+                .map_err(|e| SttError::LoadError(format!("canary: {e}")))?;
+            Ok(LoadedEngine::Canary { model, languages })
         }
         EngineType::SenseVoice | EngineType::Moonshine => {
             Err(SttError::BackendUnavailable(format!(
@@ -222,6 +280,30 @@ pub fn transcribe(
                 .map_err(|e| SttError::TranscribeError(format!("parakeet: {e}")))?;
             Ok(result.text)
         }
+        LoadedEngine::Canary { model, languages } => {
+            if translate {
+                crate::dev_log!("[STT/Canary] 'translate' ignored — dictation is never translated");
+            }
+            if initial_prompt.is_some_and(|p| !p.is_empty()) {
+                crate::dev_log!("[STT/Canary] initial_prompt ignored — Canary has no prompting");
+            }
+            let source = canary_language(language, languages)?;
+            let params = canary_params(source);
+            let result = model
+                .transcribe_with(audio, &params)
+                .map_err(|e| SttError::TranscribeError(format!("canary: {e}")))?;
+            Ok(result.text)
+        }
+    }
+}
+
+/// Transcribe in `source`, never translate: the target is pinned to the source,
+/// because transcribe-rs would otherwise reuse whatever default it has.
+fn canary_params(source: String) -> CanaryParams {
+    CanaryParams {
+        target_language: Some(source.clone()),
+        language: Some(source),
+        ..CanaryParams::default()
     }
 }
 
@@ -317,6 +399,65 @@ mod tests {
             Err(other) => panic!("expected ModelNotFound, got {other:?}"),
             Ok(_) => panic!("expected error, got ok"),
         }
+    }
+
+    #[test]
+    fn canary_variant_follows_the_vocabulary_size() {
+        assert_eq!(canary_languages_for_vocab(5_248), CANARY_FLASH_LANGUAGES);
+        assert_eq!(canary_languages_for_vocab(16_384), CANARY_V2_LANGUAGES);
+    }
+
+    #[test]
+    fn canary_is_told_the_pinned_language_and_never_translates() {
+        let params = canary_params(canary_language("FR", CANARY_FLASH_LANGUAGES).expect("fr"));
+        assert_eq!(params.language.as_deref(), Some("fr"));
+        assert_eq!(params.target_language.as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn canary_refuses_a_language_its_variant_lacks() {
+        let msg = match canary_language("it", CANARY_FLASH_LANGUAGES) {
+            Err(e) => e.to_string(),
+            Ok(lang) => panic!("Flash has no Italian token, got {lang}"),
+        };
+        assert!(msg.contains("'it'") && msg.contains("fr"), "{msg}");
+        assert_eq!(
+            canary_language("it", CANARY_V2_LANGUAGES).expect("v2 has it"),
+            "it"
+        );
+    }
+
+    #[test]
+    fn canary_unresolved_auto_is_explicit_english() {
+        assert_eq!(
+            canary_language("auto", CANARY_V2_LANGUAGES).expect("auto"),
+            "en"
+        );
+        assert_eq!(
+            canary_language("", CANARY_V2_LANGUAGES).expect("empty"),
+            "en"
+        );
+    }
+
+    /// Real inference on Canary 180M Flash. Needs the model directory in
+    /// `KT_CANARY_DIR` (e.g. extracted from blob.handy.computer/canary-180m-flash.tar.gz).
+    #[test]
+    #[ignore = "needs a Canary model on disk (KT_CANARY_DIR)"]
+    fn canary_flash_loads_and_transcribes() {
+        let dir = std::env::var("KT_CANARY_DIR").expect("KT_CANARY_DIR");
+        let mut engine = load(EngineType::Canary, Path::new(&dir), CPU).expect("load");
+        assert_eq!(engine.engine_type(), EngineType::Canary);
+        let LoadedEngine::Canary { languages, .. } = &engine else {
+            panic!("not a Canary engine");
+        };
+        assert_eq!(*languages, CANARY_FLASH_LANGUAGES);
+        // One second of a 440 Hz tone: no words, but a full pass through the
+        // preprocessor, encoder and decoder with a French prompt.
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.1)
+            .collect();
+        transcribe(&mut engine, &tone, "fr", false, None).expect("fr inference");
+        assert!(transcribe(&mut engine, &tone, "it", false, None).is_err());
     }
 
     #[test]

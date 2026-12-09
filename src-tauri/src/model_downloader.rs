@@ -1606,6 +1606,31 @@ mod tests {
     }
 
     #[test]
+    fn canary_models_ship_every_file_the_engine_loads() {
+        let models = get_available_models();
+        for (name, languages) in [("canary-180m-flash", 4), ("canary-1b-v2", 25)] {
+            let canary = models
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{name} should be registered"));
+            assert_eq!(canary.engine_type, EngineType::Canary);
+            assert!(!canary.coming_soon && canary.is_directory);
+            assert_eq!(canary.supported_languages.len(), languages, "{name}");
+            assert!(canary.supported_languages.iter().any(|l| l == "fr"));
+            // What `CanaryModel::load` opens for the int8 quantization.
+            let files: Vec<&str> = canary.files.iter().map(|f| f.filename.as_str()).collect();
+            for needed in [
+                "nemo128.onnx",
+                "encoder-model.int8.onnx",
+                "decoder-model.int8.onnx",
+                "vocab.txt",
+            ] {
+                assert!(files.contains(&needed), "{name} lacks {needed}");
+            }
+        }
+    }
+
+    #[test]
     fn test_parakeet_v3_is_available_and_recommended_for_french() {
         let models = get_available_models();
         let parakeet = models

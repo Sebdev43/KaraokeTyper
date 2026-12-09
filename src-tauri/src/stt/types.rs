@@ -11,6 +11,10 @@ pub enum EngineType {
     /// Supports 25 EU languages + RU/UK natively (language is auto-detected
     /// by the model — we don't pass a hint at inference time, unlike Whisper).
     Parakeet,
+    /// NVIDIA Canary (180M Flash: fr/en/de/es; 1B v2: 25 EU languages), int8 ONNX.
+    /// Unlike Parakeet it does not detect the language: it is told the source
+    /// language, and transcribes in it (translation is never requested).
+    Canary,
     SenseVoice,
     Moonshine,
 }
@@ -21,6 +25,7 @@ impl EngineType {
         match self {
             Self::Whisper => "whisper",
             Self::Parakeet => "parakeet",
+            Self::Canary => "canary",
             Self::SenseVoice => "sense-voice",
             Self::Moonshine => "moonshine",
         }
@@ -31,6 +36,7 @@ impl EngineType {
         match self {
             Self::Whisper => "Whisper",
             Self::Parakeet => "Parakeet V3 (FR + UE)",
+            Self::Canary => "Canary (FR + UE)",
             Self::SenseVoice => "SenseVoice",
             Self::Moonshine => "Moonshine (EN)",
         }
@@ -47,6 +53,12 @@ impl EngineType {
             // Parakeet V3: 25 EU languages + RU/UK (27 total). See NVIDIA's
             // model card; this list mirrors Handy's `parakeet_v3_languages`.
             Self::Parakeet => vec![
+                "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt",
+                "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
+            ],
+            // Canary 1B v2 (the superset; 180M Flash only has de/en/es/fr — each
+            // catalogue entry carries its own list).
+            Self::Canary => vec![
                 "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt",
                 "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
             ],
@@ -71,6 +83,7 @@ mod tests {
     fn serde_kebab_case_roundtrip() {
         for (variant, tag) in [
             (EngineType::Whisper, "\"whisper\""),
+            (EngineType::Canary, "\"canary\""),
             (EngineType::SenseVoice, "\"sense-voice\""),
             (EngineType::Moonshine, "\"moonshine\""),
         ] {
@@ -85,6 +98,7 @@ mod tests {
     fn as_str_matches_serialized_tag() {
         for variant in [
             EngineType::Whisper,
+            EngineType::Canary,
             EngineType::SenseVoice,
             EngineType::Moonshine,
         ] {

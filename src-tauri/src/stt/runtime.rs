@@ -59,7 +59,7 @@ impl SttEngine {
         let engine = load_engine(engine_type, &model_path, gpu)?;
         Ok(Self {
             engine,
-            language: config.language.clone(),
+            language: engine_language(engine_type, config),
         })
     }
 
@@ -98,6 +98,24 @@ impl SttEngine {
     pub fn backend_name(&self) -> &'static str {
         self.engine.backend_name()
     }
+}
+
+/// The language an engine is run with. Canary cannot detect one — left unset it
+/// assumes English — so "auto" becomes the interface language (French or English,
+/// which every Canary variant has). The other engines get the setting as is.
+fn engine_language(engine_type: EngineType, config: &AppConfig) -> String {
+    let language = config.language.trim();
+    if engine_type == EngineType::Canary
+        && (language.is_empty() || language.eq_ignore_ascii_case("auto"))
+    {
+        let fallback = config.ui_language.code().to_string();
+        crate::dev_log!(
+            "[STT/Canary] language 'auto' — Canary cannot detect it, using the interface language '{}'",
+            fallback
+        );
+        return fallback;
+    }
+    config.language.clone()
 }
 
 /// `config.model_path` when it names an existing local file, else the catalogue
@@ -523,6 +541,34 @@ fn needs_whisper_recheck(used: EngineType, language: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canary_on_auto_runs_in_the_interface_language() {
+        let config = AppConfig {
+            language: "auto".to_string(),
+            ui_language: crate::i18n::UiLanguage::Fr,
+            ..AppConfig::default()
+        };
+        assert_eq!(engine_language(EngineType::Canary, &config), "fr");
+        let en = AppConfig {
+            ui_language: crate::i18n::UiLanguage::En,
+            ..config.clone()
+        };
+        assert_eq!(engine_language(EngineType::Canary, &en), "en");
+        // Engines that detect the language themselves keep "auto".
+        assert_eq!(engine_language(EngineType::Whisper, &config), "auto");
+        let pinned = AppConfig {
+            language: "de".to_string(),
+            ..config
+        };
+        assert_eq!(engine_language(EngineType::Canary, &pinned), "de");
+    }
+
+    #[test]
+    fn canary_told_the_language_is_never_rechecked_on_whisper() {
+        let english = "I think that we should send the report to the team";
+        assert!(!needs_whisper_recheck(EngineType::Canary, "fr", english));
+    }
 
     #[test]
     fn only_parakeet_answering_in_the_wrong_language_is_rechecked() {

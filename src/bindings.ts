@@ -464,7 +464,13 @@ export type EngineType = "whisper" |
  * Supports 25 EU languages + RU/UK natively (language is auto-detected
  * by the model — we don't pass a hint at inference time, unlike Whisper).
  */
-"parakeet" | "sense-voice" | "moonshine"
+"parakeet" | 
+/**
+ * NVIDIA Canary (180M Flash: fr/en/de/es; 1B v2: 25 EU languages), int8 ONNX.
+ * Unlike Parakeet it does not detect the language: it is told the source
+ * language, and transcribes in it (translation is never requested).
+ */
+"canary" | "sense-voice" | "moonshine"
 export type GnomeExtensionStatus = { installed: boolean; enabled: boolean; is_gnome: boolean; is_wayland: boolean; path: string; needs_restart: boolean }
 /**
  * GPU acceleration status

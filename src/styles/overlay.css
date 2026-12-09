@@ -131,3 +131,24 @@ body {
 .overlay-shimmer {
   animation: shimmer 1s ease-in-out infinite;
 }
+
+/* Reduced motion: keep every state readable, drop the looping animations.
+   Bars rest at a mid height so the state still reads as "sound" / "working". */
+@media (prefers-reduced-motion: reduce) {
+  .overlay-container {
+    transition: none;
+  }
+
+  .dot-pulse,
+  .icon-zap,
+  .overlay-soundwave,
+  .overlay-shimmer {
+    animation: none;
+  }
+
+  .overlay-soundwave,
+  .overlay-shimmer {
+    height: 10px;
+    opacity: 0.8;
+  }
+}

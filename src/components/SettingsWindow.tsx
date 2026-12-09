@@ -88,7 +88,10 @@ const clampHoldThreshold = (ms: number) =>
 const activationModes = (t: Dict): Record<ShortcutActivation, { label: string; help: string }> => ({
   Hold: { label: t.shortcut.hold, help: t.shortcut.holdHelp },
   Toggle: { label: t.shortcut.toggle, help: t.shortcut.toggleHelp },
-  HoldOrToggle: { label: t.shortcut.holdOrToggle, help: t.shortcut.holdOrToggleHelp },
+  HoldOrToggle: {
+    label: t.shortcut.holdOrToggle,
+    help: t.shortcut.holdOrToggleHelp,
+  },
 });
 
 function SettingsWindow() {
@@ -467,7 +470,10 @@ function SettingsWindow() {
     try {
       const result = await commands.resetGpuFailureCount();
       if (result.status === "ok") {
-        await message(result.data, { title: t.performance.gpuResetTitle, kind: "info" });
+        await message(result.data, {
+          title: t.performance.gpuResetTitle,
+          kind: "info",
+        });
         // Reload GPU info and status to reflect changes
         await loadGpuInfo();
         await loadGpuStatus();
@@ -592,6 +598,18 @@ function SettingsWindow() {
       void unlistenComplete.then((fn) => fn());
     };
   }, [loadInstalledModels, setDownloadProgress]);
+
+  // Picked from the tray: already saved, so mirror it here or a later Save from
+  // this window would write the old value back.
+  useEffect(() => {
+    const unlisten = listen<string>("spoken-language-changed", (event) => {
+      setLanguage(event.payload);
+      if (loadedEngineRef.current) loadedEngineRef.current.language = event.payload;
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [setLanguage]);
 
   const startShortcutCapture = () => {
     if (isCapturing) return;

@@ -129,6 +129,14 @@ pub mod msg {
         pick("Quitter", "Quit")
     }
 
+    pub fn tray_language() -> &'static str {
+        pick("Langue dictée", "Spoken language")
+    }
+
+    pub fn tray_language_auto() -> &'static str {
+        pick("Automatique", "Automatic")
+    }
+
     // --- GNOME extension installer ---------------------------------------
 
     pub fn gnome_installed_logging_out() -> &'static str {

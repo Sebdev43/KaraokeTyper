@@ -169,9 +169,11 @@ jobs:
           workspaces: src-tauri
 
       # ort-sys (`copy-dylibs`) links the CUDA provider libraries into
-      # release/examples and release/deps and panics when they do not exist yet.
+      # examples/ and deps/ next to <profile>/build (cargo's newer build-dir
+      # layout) or <profile>/ and panics when they do not exist; same as the
+      # Windows job below.
       - name: Prepare ort-sys dylib directories
-        run: mkdir -p src-tauri/target/release/{examples,deps}
+        run: mkdir -p src-tauri/target/release/{,build/}{examples,deps}
 
       - name: Install frontend dependencies
         run: npm ci

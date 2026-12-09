@@ -26,8 +26,16 @@ const buildDirs = [triple && join(targetDir, triple, profile, "build"), join(tar
   .filter((d) => d && existsSync(d));
 
 // Most recent ort-sys build output first: an older one may point at the CPU build.
+// Two layouts: build/ort-sys-<hash>/output, and cargo's newer
+// build/ort-sys/<hash>/output.
 const outputs = buildDirs
-  .flatMap((d) => readdirSync(d).filter((n) => n.startsWith("ort-sys-")).map((n) => join(d, n, "output")))
+  .flatMap((d) =>
+    readdirSync(d).flatMap((n) => {
+      if (n.startsWith("ort-sys-")) return [join(d, n, "output")];
+      if (n === "ort-sys") return readdirSync(join(d, n)).map((h) => join(d, n, h, "output"));
+      return [];
+    }),
+  )
   .filter((f) => existsSync(f))
   .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
 

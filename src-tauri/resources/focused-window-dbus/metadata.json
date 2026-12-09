@@ -2,7 +2,7 @@
   "name": "Focused Window D-Bus",
   "description": "Exposes focused window information via D-Bus for KaraokeTyper",
   "uuid": "focused-window-dbus@karaoketyper",
-  "shell-version": ["45", "46", "47"],
-  "version": 1,
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 2,
   "url": "https://github.com/anthropics/karaoketyper"
 }

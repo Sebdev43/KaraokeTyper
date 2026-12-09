@@ -25,6 +25,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AppConfig,
   commands,
+  type GnomeExtensionReason,
   type OrphanedModel,
   type RuntimeStatus,
   type ShortcutActivation,
@@ -189,6 +190,7 @@ function SettingsWindow() {
   // Local UI state
   const [isCapturing, setIsCapturing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [gnomeExtReason, setGnomeExtReason] = useState<GnomeExtensionReason | null>(null);
   const [activeSection, setActiveSection] = useState("interface");
   const inputRef = useRef<HTMLInputElement>(null);
   // The shortcut in place before a capture started, restored on Escape or blur so a
@@ -413,6 +415,7 @@ function SettingsWindow() {
         setGnomeExtInstalled(result.data.installed);
         setGnomeExtEnabled(result.data.enabled);
         setIsGnomeWayland(result.data.is_gnome && result.data.is_wayland);
+        setGnomeExtReason(result.data.reason);
       } else {
         console.error("Failed to check GNOME extension:", result.error);
       }
@@ -865,6 +868,23 @@ function SettingsWindow() {
         title: t.common.error,
         kind: "error",
       });
+    } finally {
+      setIsInstallingGnomeExt(false);
+    }
+  };
+
+  const handleEnableGnomeExtension = async () => {
+    setIsInstallingGnomeExt(true);
+    try {
+      const result = await commands.enableFocusedWindowExtension();
+      if (result.status === "ok") {
+        setGnomeExtEnabled(result.data.enabled);
+        setGnomeExtReason(result.data.reason);
+      } else {
+        await message(result.error, { title: t.common.error, kind: "error" });
+      }
+    } catch (error) {
+      await message(String(error), { title: t.common.error, kind: "error" });
     } finally {
       setIsInstallingGnomeExt(false);
     }
@@ -1699,6 +1719,15 @@ function SettingsWindow() {
                     </div>
 
                     <div className="flex gap-2">
+                      {gnomeExtInstalled && !gnomeExtEnabled && (
+                        <Button
+                          onClick={handleEnableGnomeExtension}
+                          disabled={isInstallingGnomeExt}
+                          size="sm"
+                        >
+                          {t.gnome.enable}
+                        </Button>
+                      )}
                       <Button
                         onClick={handleInstallGnomeExtension}
                         disabled={isInstallingGnomeExt || gnomeExtInstalled}
@@ -1724,8 +1753,8 @@ function SettingsWindow() {
                     </div>
                   </div>
 
-                  {gnomeExtInstalled && !gnomeExtEnabled && (
-                    <p className="text-sm text-destructive">{t.gnome.notEnabled}</p>
+                  {gnomeExtInstalled && !gnomeExtEnabled && gnomeExtReason && (
+                    <p className="text-sm text-destructive">{t.gnome.reasons[gnomeExtReason]}</p>
                   )}
                 </CardContent>
               </Card>

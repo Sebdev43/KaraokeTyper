@@ -202,11 +202,19 @@ export const en: Dict = {
     installExtension: "Install the extension",
     confirmInstallTitle: "Terminal extension",
     confirmInstallBody:
-      "Install the GNOME extension for terminal detection?\n\nIt pastes with Ctrl+Shift+V in terminals automatically.\n\nNote: the session restarts automatically after the install.",
+      "Install the GNOME extension for terminal detection?\n\nIt pastes with Ctrl+Shift+V in terminals automatically.",
     confirmRemoveTitle: "Remove the extension",
     confirmRemoveBody: "Remove the terminal detection extension?",
-    notEnabled:
-      "Extension installed but not enabled. Enable it in the GNOME Extensions app or run: gnome-extensions enable focused-window-dbus@karaoketyper",
+    enable: "Enable",
+    reasons: {
+      out_of_date: "Your GNOME version refuses this version of the extension. Update KaraokeTyper.",
+      user_extensions_disabled:
+        "Extensions are turned off in GNOME. Turn them back on in the Extensions app (switch at the top), then click Enable.",
+      needs_relogin:
+        "Extension enabled. GNOME will load it at your next login: log out and back in whenever it suits you.",
+      error: "GNOME could not load the extension. Click Enable to try again.",
+      disabled: "Extension disabled. Click Enable.",
+    },
   },
   sounds: {
     title: "Application sounds",

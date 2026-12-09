@@ -263,6 +263,50 @@ async getGpuInfo() : Promise<Result<GpuInfo, string>> {
 }
 },
 /**
+ * The transcription history as Settings shows it.
+ */
+async getHistory() : Promise<HistoryView> {
+    return await TAURI_INVOKE("get_history");
+},
+/**
+ * Put one history entry on the clipboard.
+ */
+async copyHistoryEntry(id: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("copy_history_entry", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteHistoryEntry(id: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_history_entry", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async clearHistory() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("clear_history") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Turn the history on or off; off also erases it.
+ */
+async setHistoryEnabled(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_history_enabled", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Engine, compute device and last measured latency, for the settings footer.
  */
 async getRuntimeStatus() : Promise<RuntimeStatus> {
@@ -455,6 +499,15 @@ fallback_reason: string | null;
  * Current failure count
  */
 failure_count: number }
+export type HistoryEntry = { id: number; 
+/**
+ * Unix time in milliseconds (a float so it reaches TypeScript as a number).
+ */
+created_at_ms: number; text: string }
+/**
+ * What Settings shows: the switch and the entries, newest first.
+ */
+export type HistoryView = { enabled: boolean; entries: HistoryEntry[] }
 /**
  * How the running binary was installed. Used to pick the right update path.
  */

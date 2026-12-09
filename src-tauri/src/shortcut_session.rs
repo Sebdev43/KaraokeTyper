@@ -14,7 +14,7 @@ use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 
 /// Where the executor's effects are queued.
@@ -110,6 +110,21 @@ async fn discard_recording(app_handle: &AppHandle) {
     crate::hide_overlay_animated(app_handle);
 }
 
+/// Add a finished dictation to the local history and tell Settings about it.
+fn record_in_history(app_handle: &AppHandle, text: &str) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1_000.0)
+        .unwrap_or(0.0);
+    match app_handle.state::<AppState>().history.add(text, now_ms) {
+        Ok(true) => {
+            let _ = app_handle.emit("history-changed", ());
+        }
+        Ok(false) => {}
+        Err(e) => crate::dev_log!("[HISTORY] Not saved: {}", e),
+    }
+}
+
 /// Whether Escape asked the running pipeline to drop its result.
 fn abort_requested(app_handle: &AppHandle) -> bool {
     app_handle
@@ -195,6 +210,9 @@ async fn run_stop_pipeline(app_handle: &AppHandle) {
         crate::hide_overlay_animated(app_handle);
         return;
     }
+
+    // Kept before pasting: a paste that fails must not take the text with it.
+    record_in_history(app_handle, &transcription);
 
     // Linux hides the overlay before pasting: RustDesk and other remote desktops need
     // unambiguous focus. Elsewhere the target keeps focus while the overlay is up, so

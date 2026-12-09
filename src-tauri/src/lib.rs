@@ -36,6 +36,7 @@ mod config;
 mod glibc_compat;
 mod gnome_extension;
 mod gpu;
+mod history;
 mod i18n;
 mod keyboard_listener;
 mod memory;
@@ -143,6 +144,8 @@ pub(crate) struct AppState {
     /// Release → text typed of the last dictation that reached the target window,
     /// in milliseconds; 0 until one has.
     pub(crate) last_latency_ms: std::sync::atomic::AtomicU32,
+    /// The last dictations, kept locally so a failed paste loses nothing.
+    pub(crate) history: Arc<history::HistoryStore>,
 }
 
 /// Everything `TextOutput` needs, read from the config in one go.
@@ -221,6 +224,10 @@ impl Default for AppState {
             idle_watcher_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_requested: std::sync::atomic::AtomicBool::new(false),
             last_latency_ms: std::sync::atomic::AtomicU32::new(0),
+            history: Arc::new(history::HistoryStore::load(
+                history::default_path()
+                    .unwrap_or_else(|| std::env::temp_dir().join("karaoketyper-history.json")),
+            )),
         }
     }
 }
@@ -1720,6 +1727,44 @@ fn get_gpu_info() -> Result<GpuInfo, String> {
     })
 }
 
+/// The transcription history as Settings shows it.
+#[tauri::command]
+#[specta::specta]
+fn get_history(state: State<'_, AppState>) -> history::HistoryView {
+    state.history.view()
+}
+
+/// Put one history entry on the clipboard.
+#[tauri::command]
+#[specta::specta]
+fn copy_history_entry(id: u32, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = state
+        .history
+        .text(id)
+        .ok_or_else(|| "History entry not found".to_string())?;
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn delete_history_entry(id: u32, state: State<'_, AppState>) -> Result<(), String> {
+    state.history.delete(id)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.history.clear()
+}
+
+/// Turn the history on or off; off also erases it.
+#[tauri::command]
+#[specta::specta]
+fn set_history_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.history.set_enabled(enabled)
+}
+
 /// Engine, compute device and last measured latency, for the settings footer.
 #[tauri::command]
 #[specta::specta]
@@ -2070,6 +2115,11 @@ pub fn run() {
             get_gpu_info,
             get_gpu_status,
             get_runtime_status,
+            get_history,
+            copy_history_entry,
+            delete_history_entry,
+            clear_history,
+            set_history_enabled,
             reset_gpu_failure_count,
             check_ollama_status,
             updater::check_for_update_cmd,

@@ -9,6 +9,7 @@ import {
   Clock,
   Cpu,
   Download,
+  History as HistoryIcon,
   Info,
   Keyboard,
   Languages,
@@ -32,6 +33,7 @@ import {
   type ShortcutActivation,
   type UiLanguage,
 } from "@/bindings";
+import { HistorySection } from "@/components/HistorySection";
 import { UpdateChecker } from "@/components/UpdateChecker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -992,6 +994,7 @@ function SettingsWindow() {
             { id: "feedback", icon: Volume2, label: t.nav.sounds },
             { id: "unload", icon: Clock, label: t.nav.unload },
             { id: "ollama", icon: SpellCheck, label: t.nav.ollama },
+            { id: "history", icon: HistoryIcon, label: t.nav.history },
             { id: "about", icon: Info, label: t.nav.about },
           ].map(({ id, icon: Icon, label }) => (
             <button
@@ -1936,6 +1939,15 @@ function SettingsWindow() {
                 )}
               </CardContent>
             </Card>
+
+            {/* Transcription history */}
+            <div
+              ref={(el) => {
+                sectionRefs.current.history = el;
+              }}
+            >
+              <HistorySection />
+            </div>
 
             {/* About */}
             <Card

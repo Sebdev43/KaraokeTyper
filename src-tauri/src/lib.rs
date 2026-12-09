@@ -1246,9 +1246,17 @@ pub(crate) fn flash_overlay(app: &AppHandle, state: &str, millis: u64) {
     });
 }
 
-/// A dictation reached its end: "done" (typed) or "cancelled", briefly.
+/// A dictation reached its end: "done" (typed) or "cancelled", briefly — only on an
+/// overlay still on screen. Linux hides it before pasting, and showing it again
+/// there hands it the keyboard focus on GNOME Wayland (which ignores `focusable`):
+/// the keys typed right after the dictation would land in the overlay.
 pub(crate) fn flash_overlay_outcome(app: &AppHandle, state: &str) {
-    flash_overlay(app, state, OVERLAY_FLASH_MS);
+    let visible = app
+        .get_webview_window("overlay")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if visible {
+        flash_overlay(app, state, OVERLAY_FLASH_MS);
+    }
 }
 
 /// Show `error` in the overlay, then fade it out after `OVERLAY_ERROR_MS`.
@@ -2096,6 +2104,7 @@ pub fn run() {
             get_system_info,
             gnome_extension::check_focused_window_extension,
             gnome_extension::install_focused_window_extension,
+            gnome_extension::enable_focused_window_extension,
             gnome_extension::remove_focused_window_extension,
             get_autostart_enabled,
             set_autostart_enabled,
@@ -2153,6 +2162,14 @@ pub fn run() {
             // Create overlay window programmatically (like Handy)
             // Not in tauri.conf.json — gives full control over window properties
             create_overlay_window(app.handle());
+
+            // Refresh/enable the GNOME terminal-detection extension off the main
+            // thread: it shells out to gnome-extensions and gsettings.
+            #[cfg(target_os = "linux")]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || gnome_extension::maintain_on_startup(&app_handle));
+            }
 
             // Initialize STT engine at startup
             dev_log!("[STARTUP] Initializing STT engine...");

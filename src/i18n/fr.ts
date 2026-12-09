@@ -206,11 +206,20 @@ export const fr = {
     installExtension: "Installer l'extension",
     confirmInstallTitle: "Extension Terminal",
     confirmInstallBody:
-      "Installer l'extension GNOME pour la détection de terminal ?\n\nCela permet de coller automatiquement avec Ctrl+Shift+V dans les terminaux.\n\nNote : la session sera redémarrée automatiquement après l'installation.",
+      "Installer l'extension GNOME pour la détection de terminal ?\n\nCela permet de coller automatiquement avec Ctrl+Shift+V dans les terminaux.",
     confirmRemoveTitle: "Supprimer l'extension",
     confirmRemoveBody: "Supprimer l'extension de détection de terminal ?",
-    notEnabled:
-      "Extension installée mais non activée. Activez-la dans l'application Extensions GNOME ou lancez : gnome-extensions enable focused-window-dbus@karaoketyper",
+    enable: "Activer",
+    reasons: {
+      out_of_date:
+        "Votre version de GNOME refuse cette version de l'extension. Mettez KaraokeTyper à jour.",
+      user_extensions_disabled:
+        "Les extensions sont désactivées dans GNOME. Réactivez-les dans l'application Extensions (interrupteur en haut), puis cliquez sur Activer.",
+      needs_relogin:
+        "Extension activée. GNOME la chargera à votre prochaine connexion : fermez la session et reconnectez-vous quand cela vous convient.",
+      error: "GNOME n'a pas pu charger l'extension. Cliquez sur Activer pour réessayer.",
+      disabled: "Extension désactivée. Cliquez sur Activer.",
+    },
   },
   sounds: {
     title: "Sons de l'application",

@@ -807,6 +807,14 @@ pub(crate) async fn do_stop_recording(
 
 /// Upper bound on one transcription: generous for a slow CPU (several times
 /// real time) but finite, so a wedged engine cannot hold the app in Processing.
+/// Trailing silence appended before transcription, in 16 kHz samples.
+fn end_padding_for(engine: stt::EngineType) -> usize {
+    match engine {
+        stt::EngineType::Whisper => 16_000, // 1000 ms
+        _ => 3_200,                         // 200 ms
+    }
+}
+
 fn transcription_timeout(duration_secs: f32) -> std::time::Duration {
     let audio = if duration_secs.is_nan() {
         0.0
@@ -930,11 +938,29 @@ async fn stop_and_transcribe(
         t0.elapsed().as_millis()
     );
 
+    // Routed here rather than inside `transcribe` so the padding and the overlay can
+    // follow the engine that is about to run.
+    let lane = state
+        .engines
+        .lane_for_recording(&state.config, duration_secs);
+    let routed_engine = match lane {
+        stt::SttLane::FastParakeet => stt::EngineType::Parakeet,
+        stt::SttLane::Primary => {
+            state
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stt_backend
+        }
+    };
+
     // Add silence padding at START and END to prevent Whisper from cutting off words
     // START padding: compensates for CPAL stream startup delay
-    // END padding: prevents Whisper from truncating the last words
+    // END padding: Whisper truncates the last words without a long one; Canary and
+    // Parakeet (encoder-decoder on ONNX) instead make up a sentence out of a second
+    // of digital silence, so they get a short tail only.
     let start_padding_samples = 3200; // 200ms at 16kHz (covers pipeline startup delay)
-    let end_padding_samples = 16000; // 1000ms at 16kHz (increased for better end capture)
+    let end_padding_samples = end_padding_for(routed_engine);
 
     let mut padded_audio =
         Vec::with_capacity(start_padding_samples + audio_data.len() + end_padding_samples);
@@ -985,23 +1011,11 @@ async fn stop_and_transcribe(
     } else {
         Some(initial_prompt.clone())
     };
-    // Routed here rather than inside `transcribe` so the overlay can name the engine
-    // that is about to run instead of a generic "processing".
-    let lane = state
-        .engines
-        .lane_for_recording(&state.config, duration_secs);
     if let Some(overlay) = app_handle.get_webview_window("overlay") {
-        let engine = match lane {
-            stt::SttLane::FastParakeet => stt::EngineType::Parakeet,
-            stt::SttLane::Primary => {
-                state
-                    .config
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .stt_backend
-            }
-        };
-        let _ = overlay.emit("overlay-engine", session_feedback::engine_label(engine));
+        let _ = overlay.emit(
+            "overlay-engine",
+            session_feedback::engine_label(routed_engine),
+        );
     }
     let prompt_sent = prompt_for_whisper.is_some();
     let stt::Transcript {
@@ -2628,6 +2642,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whisper_gets_a_long_silent_tail() {
+        assert_eq!(end_padding_for(stt::EngineType::Whisper), 16_000);
+        assert_eq!(end_padding_for(stt::EngineType::Canary), 3_200);
+        assert_eq!(end_padding_for(stt::EngineType::Parakeet), 3_200);
+    }
 
     #[test]
     fn transcription_timeout_scales_with_the_audio_and_is_finite() {

@@ -299,7 +299,7 @@ function SettingsWindow() {
         // No control in this window for these four: without the round-trip, Save would
         // overwrite whatever the backend holds with the store defaults.
         setCustomWords(result.data.custom_words ?? []);
-        setCustomWordsThreshold(result.data.custom_words_threshold ?? 0.3);
+        setCustomWordsThreshold(result.data.custom_words_threshold ?? 0.18);
         setFillerRemovalEnabled(result.data.filler_removal_enabled ?? true);
         setStutterCollapseEnabled(result.data.stutter_collapse_enabled ?? true);
         loadedEngineRef.current = {

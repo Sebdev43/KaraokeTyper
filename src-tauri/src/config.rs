@@ -104,10 +104,16 @@ pub struct AppConfig {
     /// Words that Whisper frequently misrecognizes (names, technical terms, etc.)
     #[serde(default)]
     pub custom_words: Vec<String>,
-    /// Fuzzy matching threshold (0.0 = exact, 1.0 = anything matches).
-    /// Default: 0.3 — good balance for French speech correction.
+    /// Fuzzy matching threshold: edit distance over word length, accents ignored
+    /// (0.0 = exact, 1.0 = anything matches).
+    /// Default: 0.18, the value Handy and Parler use on the same scale.
     #[serde(default = "default_custom_words_threshold")]
     pub custom_words_threshold: f32,
+    /// Set once a stored threshold has been checked against the old 0.3 default,
+    /// so a user who picks 0.3 again later keeps it. Absent from older files.
+    #[serde(default)]
+    #[specta(skip)]
+    pub custom_words_threshold_migrated: bool,
     /// Enable filler word removal ("euh", "um", "ah", etc.)
     #[serde(default = "default_true")]
     pub filler_removal_enabled: bool,
@@ -186,8 +192,11 @@ fn default_volume() -> f32 {
     0.7
 }
 fn default_custom_words_threshold() -> f32 {
-    0.3
+    0.18
 }
+
+/// The fuzzy threshold every install had before 0.18 (see `apply_migrations`).
+const LEGACY_CUSTOM_WORDS_THRESHOLD: f32 = 0.3;
 
 /// Auto-detect GPU: enable if compiled with GPU support
 fn auto_detect_gpu() -> bool {
@@ -221,6 +230,7 @@ impl Default for AppConfig {
             paste_method: PasteMethod::default(),
             custom_words: Vec::new(),
             custom_words_threshold: default_custom_words_threshold(),
+            custom_words_threshold_migrated: true,
             filler_removal_enabled: true,
             stutter_collapse_enabled: true,
             stt_backend: EngineType::default(),
@@ -366,6 +376,17 @@ fn apply_migrations(config: &mut AppConfig) -> bool {
         changed = true;
     }
 
+    // 0.3 was the default under a Soundex boost that no longer exists; still
+    // holding it means it was never tuned, so move it to the new default.
+    if !config.custom_words_threshold_migrated {
+        if (config.custom_words_threshold - LEGACY_CUSTOM_WORDS_THRESHOLD).abs() < 1e-6 {
+            crate::dev_log!("[CONFIG] Migration: custom_words_threshold 0.3 -> 0.18");
+            config.custom_words_threshold = default_custom_words_threshold();
+        }
+        config.custom_words_threshold_migrated = true;
+        changed = true;
+    }
+
     changed
 }
 
@@ -489,6 +510,7 @@ mod tests {
             paste_method: PasteMethod::CtrlShiftV,
             custom_words: vec!["Claude".to_string(), "Tauri".to_string()],
             custom_words_threshold: 0.25,
+            custom_words_threshold_migrated: true,
             filler_removal_enabled: true,
             stutter_collapse_enabled: true,
             stt_backend: EngineType::default(),
@@ -803,6 +825,42 @@ mod tests {
             "known defect: the GPU migration is not idempotent"
         );
         assert!(config.use_gpu);
+    }
+
+    /// A file written before 0.18 still holding the untouched 0.3 default.
+    fn legacy_threshold_json(threshold: f32) -> String {
+        let mut stored = default_config_json();
+        let map = stored.as_object_mut().unwrap();
+        map.remove("custom_words_threshold_migrated");
+        map.insert(
+            "custom_words_threshold".into(),
+            serde_json::json!(threshold),
+        );
+        serde_json::to_string(&stored).unwrap()
+    }
+
+    #[test]
+    fn legacy_default_threshold_moves_to_the_new_default() {
+        let (config, needs_save) = AppConfig::from_content(&legacy_threshold_json(0.3)).unwrap();
+        assert!(needs_save);
+        assert_eq!(config.custom_words_threshold, 0.18);
+        assert!(config.custom_words_threshold_migrated);
+    }
+
+    #[test]
+    fn tuned_legacy_threshold_is_kept() {
+        let (config, _) = AppConfig::from_content(&legacy_threshold_json(0.4)).unwrap();
+        assert_eq!(config.custom_words_threshold, 0.4);
+    }
+
+    #[test]
+    fn threshold_chosen_after_the_migration_is_kept() {
+        let mut config = AppConfig {
+            custom_words_threshold: 0.3,
+            ..AppConfig::default()
+        };
+        let _ = apply_migrations(&mut config);
+        assert_eq!(config.custom_words_threshold, 0.3);
     }
 
     #[test]

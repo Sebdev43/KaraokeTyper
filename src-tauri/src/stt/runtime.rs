@@ -228,6 +228,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A transcription and the engine that produced it. Only Whisper reads the
+/// initial prompt, so callers need the engine to know whether the custom words
+/// were already prompted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transcript {
+    pub text: String,
+    pub engine: EngineType,
+}
+
 /// The two engine slots: the user's primary engine and the Parakeet fast lane.
 ///
 /// Both are kept resident while hybrid mode is active so a short dictation never
@@ -417,7 +426,7 @@ impl EngineSlots {
         lane: SttLane,
         padded_audio: Vec<f32>,
         prompt_for_whisper: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<Transcript, String> {
         let _inference = lock(&INFERENCE_GUARD);
 
         let (lane, mut engine) = match self.take_or_load(lane, config) {
@@ -449,7 +458,7 @@ impl EngineSlots {
                 let text = result?;
                 let language = lock(config).language.clone();
                 if !needs_whisper_recheck(used, &language, &text) {
-                    return Ok(text);
+                    return Ok(Transcript { text, engine: used });
                 }
                 crate::dev_log!(
                     "[STT] Parakeet answered in English for pinned '{}' — re-running on Whisper",
@@ -461,14 +470,17 @@ impl EngineSlots {
                     &padded_audio,
                     prompt_for_whisper.as_deref(),
                 ) {
-                    Some(Ok(redone)) => Ok(redone),
+                    Some(Ok(redone)) => Ok(Transcript {
+                        text: redone,
+                        engine: EngineType::Whisper,
+                    }),
                     Some(Err(e)) => {
                         crate::dev_log!("[STT] Whisper re-run failed ({}) — keeping Parakeet", e);
-                        Ok(text)
+                        Ok(Transcript { text, engine: used })
                     }
                     None => {
                         crate::dev_log!("[STT] No Whisper model installed — keeping Parakeet");
-                        Ok(text)
+                        Ok(Transcript { text, engine: used })
                     }
                 }
             }

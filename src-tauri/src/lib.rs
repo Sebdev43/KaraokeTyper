@@ -262,7 +262,7 @@ impl AppState {
         lane: stt::SttLane,
         padded_audio: Vec<f32>,
         prompt_for_whisper: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<stt::Transcript, String> {
         let engines = self.engines.clone();
         let config = Arc::clone(&self.config);
         tokio::task::spawn_blocking(move || {
@@ -965,24 +965,20 @@ async fn stop_and_transcribe(
     update_stt_activity(state);
 
     // Read text processing config before entering spawn_blocking
-    let (custom_words, custom_words_threshold, filler_removal, stutter_collapse) = {
+    let (custom_words, custom_words_threshold, filler_removal, stutter_collapse, language) = {
         let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
         (
             cfg.custom_words.clone(),
             cfg.custom_words_threshold,
             cfg.filler_removal_enabled,
             cfg.stutter_collapse_enabled,
+            cfg.language.clone(),
         )
     };
 
     // Build initial_prompt from custom words to bias Whisper recognition
-    let initial_prompt = text_processing::build_initial_prompt(&custom_words, {
-        &state
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .language
-    });
+    let initial_prompt = text_processing::build_initial_prompt(&custom_words, &language);
+    let prompted_count = text_processing::prompted_word_count(&custom_words, &language);
 
     let prompt_for_whisper = if initial_prompt.is_empty() {
         None
@@ -1007,12 +1003,27 @@ async fn stop_and_transcribe(
         };
         let _ = overlay.emit("overlay-engine", session_feedback::engine_label(engine));
     }
-    let transcription = with_deadline(
+    let prompt_sent = prompt_for_whisper.is_some();
+    let stt::Transcript {
+        text: transcription,
+        engine,
+    } = with_deadline(
         "Transcription",
         transcription_timeout(duration_secs),
         state.transcribe(lane, padded_audio, prompt_for_whisper),
     )
     .await?;
+    // Only Whisper reads the prompt; Parakeet and Canary ignore it.
+    let prompted = prompt_sent && engine == stt::EngineType::Whisper;
+    let prompted_words = &custom_words[..if prompted { prompted_count } else { 0 }];
+    // On silence, a prompted Whisper can answer with the vocabulary list itself.
+    let transcription =
+        if prompted && text_processing::echoes_vocabulary(&transcription, prompted_words) {
+            dev_log!("[TEXT] Transcript only repeats the vocabulary prompt — dropped");
+            String::new()
+        } else {
+            transcription
+        };
 
     // Update activity again after transcription
     update_stt_activity(state);
@@ -1023,11 +1034,14 @@ async fn stop_and_transcribe(
         transcription
     );
 
-    // Apply text processing pipeline: filler removal → stutter collapse → custom words
+    // Apply text processing pipeline: filler removal → stutter collapse → custom words.
+    // Words Whisper already got in its prompt skip the fuzzy pass (it would only
+    // second-guess the decoder); the rest, and every word for other engines, keep it.
     let transcription = {
         let processed = text_processing::process_transcription(
             &transcription,
-            &custom_words,
+            &custom_words[prompted_words.len()..],
+            &language,
             custom_words_threshold,
             filler_removal,
             stutter_collapse,
@@ -1393,8 +1407,10 @@ async fn load_settings(state: State<'_, AppState>) -> Result<AppConfig, String> 
 async fn save_settings(
     app_handle: AppHandle,
     state: State<'_, AppState>,
-    new_config: AppConfig,
+    mut new_config: AppConfig,
 ) -> Result<(), String> {
+    // The window never sends this flag; whatever it saves is already a current choice.
+    new_config.custom_words_threshold_migrated = true;
     let (
         old_shortcut,
         old_device,
@@ -1627,7 +1643,8 @@ async fn transcribe_audio(
         transcription_timeout(duration_secs),
         state.transcribe(lane, padded_audio, prompt_for_whisper),
     )
-    .await?;
+    .await?
+    .text;
 
     dev_log!("[TRANSCRIBE] Result: '{}'", transcription);
 

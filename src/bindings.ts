@@ -448,8 +448,9 @@ export type AppConfig = { shortcut: string; audio_device_index: number; audio_de
  */
 custom_words?: string[]; 
 /**
- * Fuzzy matching threshold (0.0 = exact, 1.0 = anything matches).
- * Default: 0.3 — good balance for French speech correction.
+ * Fuzzy matching threshold: edit distance over word length, accents ignored
+ * (0.0 = exact, 1.0 = anything matches).
+ * Default: 0.18, the value Handy and Parler use on the same scale.
  */
 custom_words_threshold?: number; 
 /**

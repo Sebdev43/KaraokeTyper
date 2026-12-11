@@ -3,26 +3,84 @@
 //! Applied after Whisper transcription, before Ollama (if enabled).
 //! Inspired by Handy's approach: custom words + filler removal + stutter collapse.
 
-/// Build a Whisper initial_prompt from custom words to bias recognition.
-/// The prompt tells Whisper "these words are likely to appear" which
-/// significantly improves recognition of names, technical terms, etc.
-pub fn build_initial_prompt(custom_words: &[String], language: &str) -> String {
-    if custom_words.is_empty() {
-        return String::new();
-    }
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::UnicodeNormalization;
 
-    // Whisper's initial_prompt has a 224-token limit.
-    // Put the most important words (custom vocabulary) near the end
-    // where they have the strongest influence on the decoder.
-    let prefix = match language {
+/// Whisper's decoder accepts at most 224 prompt tokens (`n_text_ctx / 2`);
+/// whisper.cpp silently drops the *start* of a longer prompt.
+const WHISPER_PROMPT_TOKEN_BUDGET: usize = 224;
+
+/// Conservative token count for Whisper's BPE: one token per two UTF-8 bytes,
+/// rounded up. Real BPE averages 3-4 bytes per token on French/English text and
+/// an accented letter is 2 bytes, so this overestimates and keeps the prompt
+/// under budget without needing the tokenizer.
+fn estimated_tokens(text: &str) -> usize {
+    text.len().div_ceil(2)
+}
+
+fn prompt_prefix(language: &str) -> &'static str {
+    match language {
         "fr" => "Vocabulaire:",
-        "en" => "Vocabulary:",
         "de" => "Wortschatz:",
         "es" => "Vocabulario:",
         _ => "Vocabulary:",
-    };
+    }
+}
 
-    format!("{} {}", prefix, custom_words.join(", "))
+/// How many custom words, from the start of the list, fit in the Whisper
+/// prompt. Words past this count are not prompted and still need the fuzzy
+/// correction after transcription.
+pub fn prompted_word_count(custom_words: &[String], language: &str) -> usize {
+    let mut used = estimated_tokens(prompt_prefix(language));
+    for (index, word) in custom_words.iter().enumerate() {
+        // +1 for the ", " separator.
+        let cost = estimated_tokens(word) + 1;
+        if used + cost > WHISPER_PROMPT_TOKEN_BUDGET {
+            return index;
+        }
+        used += cost;
+    }
+    custom_words.len()
+}
+
+/// Build a Whisper initial_prompt from custom words to bias recognition.
+/// The prompt tells Whisper "these words are likely to appear" which
+/// significantly improves recognition of names, technical terms, etc.
+/// Only the words that fit the 224-token budget are included, whole.
+pub fn build_initial_prompt(custom_words: &[String], language: &str) -> String {
+    let words = &custom_words[..prompted_word_count(custom_words, language)];
+    if words.is_empty() {
+        return String::new();
+    }
+    format!("{} {}", prompt_prefix(language), words.join(", "))
+}
+
+/// Whether `text` is the custom words read back instead of a transcript. A
+/// model that takes them as a prompt can answer audio with no speech in it by
+/// repeating the list, or the end of it, in order. Ported from Handy.
+pub fn echoes_vocabulary(text: &str, vocabulary: &[String]) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let said = words(text);
+    // Walk the text once, finding the custom words in the order of the list.
+    let (mut at, mut found, mut covered) = (0, 0, 0);
+    for term in vocabulary.iter().map(|term| words(term)) {
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(offset) = said[at..].windows(term.len()).position(|w| w == term) {
+            at += offset + term.len();
+            found += 1;
+            covered += term.len();
+        }
+    }
+    // A sentence that uses a few custom words is speech. Three or more of
+    // them in list order, with next to nothing else, is the list.
+    found >= 3 && covered * 4 >= said.len() * 3
 }
 
 /// Known Whisper hallucinations — phrases the model has memorised from its
@@ -83,9 +141,14 @@ const HALLUCINATED_PHRASES: &[&str] = &[
 
 /// Full text processing pipeline.
 /// Order: hallucination strip → filler removal → stutter collapse → custom words → whitespace normalization.
+///
+/// `custom_words` are the words still to fuzzy-correct: callers leave out the
+/// ones Whisper already received in its prompt. `language` is the dictation
+/// language ("auto" when unknown) and selects the filler list.
 pub fn process_transcription(
     text: &str,
     custom_words: &[String],
+    language: &str,
     threshold: f32,
     filler_removal: bool,
     stutter_collapse: bool,
@@ -97,7 +160,7 @@ pub fn process_transcription(
     let mut result = strip_hallucinated_phrases(text);
 
     if filler_removal {
-        result = remove_filler_words(&result);
+        result = remove_filler_words(&result, language);
     }
 
     if stutter_collapse {
@@ -141,34 +204,40 @@ fn strip_hallucinated_phrases(text: &str) -> String {
     out
 }
 
-/// Remove filler words common in French and English speech.
-/// Preserves punctuation attached to surrounding words.
-fn remove_filler_words(text: &str) -> String {
-    let fillers_fr = [
-        "euh", "heu", "bah", "ben", "beh", "hein", "hmm", "hm", "mm", "ah", "oh", "eh",
-    ];
-    let fillers_en = [
-        "uh", "um", "uhm", "umm", "hmm", "hm", "mm", "ah", "oh", "eh",
-        "like", // only when standalone filler
-    ];
+/// Filler tokens that are not words in any language KaraokeTyper dictates in,
+/// so removing them is safe whatever the language. Anything that is a real word
+/// somewhere ("ben", "bah", "hein", "ah", "oh", "eh" in French, "um" in German
+/// and Portuguese, "mm" for millimetres, English "like") is left out.
+const UNIVERSAL_FILLER_WORDS: &[&str] = &[
+    "euh", "heu", "uh", "uhh", "uhm", "umm", "ehm", "ahm", "hmm", "hm", "mmm",
+];
 
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut result: Vec<&str> = Vec::with_capacity(words.len());
-
-    for word in &words {
-        let clean = word
-            .trim_matches(|c: char| c.is_ascii_punctuation())
-            .to_lowercase();
-
-        let is_filler =
-            fillers_fr.contains(&clean.as_str()) || fillers_en.contains(&clean.as_str());
-
-        if !is_filler {
-            result.push(word);
-        }
+/// Fillers that are only safe to remove when the text is known to be in
+/// `language`, because the same token is a real word elsewhere.
+fn language_filler_words(language: &str) -> &'static [&'static str] {
+    let base = language.split(['-', '_']).next().unwrap_or(language);
+    match base.to_ascii_lowercase().as_str() {
+        "en" => &["um", "ah", "eh"],
+        "de" => &["äh", "ähm"],
+        // French interjections ("ben", "bah", "hein", "ah", "oh") are words the
+        // speaker means to type; only the universal tier applies.
+        _ => &[],
     }
+}
 
-    result.join(" ")
+/// Remove filler words for the dictation `language` ("auto" → universal tier only).
+/// Preserves punctuation attached to surrounding words.
+fn remove_filler_words(text: &str, language: &str) -> String {
+    let gated = language_filler_words(language);
+    text.split_whitespace()
+        .filter(|word| {
+            let clean = word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            !UNIVERSAL_FILLER_WORDS.contains(&clean.as_str()) && !gated.contains(&clean.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Collapse stutters: 3+ consecutive repetitions of short words (1-2 chars)
@@ -211,167 +280,117 @@ fn collapse_stutters(text: &str) -> String {
     result.join(" ")
 }
 
-/// Apply custom word corrections using fuzzy matching.
-/// For each word in the transcription, check if it's close to any custom word.
-/// Uses normalized Levenshtein distance + Soundex phonetic bonus.
+/// Comparison key: accents stripped (NFD, combining marks removed), lowercase,
+/// letters and digits only. "Café" and "cafe" share the key "cafe".
+fn match_key(text: &str) -> String {
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c) && c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Score of `candidate` against `key`: Levenshtein distance over the longer
+/// length, on accent-free keys (0.0 = identical, 1.0 = nothing in common).
+/// Same scale as Handy and Parler, so their 0.18 default means the same here.
+///
+/// No phonetic boost: the Soundex boost this replaced encodes English letter
+/// sounds (it misses French homophones such as "au"/"o", "é"/"er" and merges
+/// unrelated words), so it biased matches against French speech. Accent
+/// folding covers the main French failure (a missing or wrong accent).
+fn match_score(candidate: &str, key: &str) -> Option<f32> {
+    let candidate_len = candidate.chars().count();
+    let key_len = key.chars().count();
+    let max_len = candidate_len.max(key_len);
+    // Short tokens (articles, prepositions) are never corrected, and long
+    // runs are not names.
+    if candidate_len <= 2 || candidate_len > 50 {
+        return None;
+    }
+    // At most 25% length difference (at least 2 chars), so an n-gram cannot
+    // swallow a much shorter custom word.
+    let max_diff = (max_len as f32 * 0.25).max(2.0);
+    if candidate_len.abs_diff(key_len) as f32 > max_diff {
+        return None;
+    }
+    Some(strsim::levenshtein(candidate, key) as f32 / max_len as f32)
+}
+
+/// Apply custom word corrections using fuzzy matching on n-grams of 1 to 3
+/// words (so "claud code" can become "Claude Code"). At each position the
+/// closest n-gram wins; an n-gram never spans punctuation. Ported from Handy.
 fn apply_custom_words(text: &str, custom_words: &[String], threshold: f32) -> String {
+    let keys: Vec<(&str, String)> = custom_words
+        .iter()
+        .map(|cw| (cw.as_str(), match_key(cw)))
+        .filter(|(_, key)| !key.is_empty())
+        .collect();
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut result: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
 
-    // Precompute per-custom-word data ONCE instead of recomputing lowercase +
-    // soundex inside the inner loop for every transcript word (was O(n*m) with
-    // redundant allocations on the post-transcription hot path).
-    struct PreparedWord<'a> {
-        original: &'a str,
-        lower: String,
-        char_len: usize,
-        soundex: String,
-    }
-    let prepared: Vec<PreparedWord> = custom_words
-        .iter()
-        .map(|cw| {
-            let lower = cw.to_lowercase();
-            let char_len = lower.chars().count();
-            let soundex = soundex(&lower);
-            PreparedWord {
-                original: cw.as_str(),
-                lower,
-                char_len,
-                soundex,
-            }
-        })
-        .collect();
-
-    for word in &words {
-        // Extract the core word (without surrounding punctuation)
-        let (prefix_punct, core, suffix_punct) = split_punctuation(word);
-        let core_lower = core.to_lowercase();
-        // Character count (not byte len) so accented French words aren't
-        // mis-measured by the length filter below.
-        let core_char_len = core_lower.chars().count();
-
-        // Skip very short words (articles, prepositions) — they shouldn't be corrected
-        if core_char_len <= 2 {
-            result.push(word.to_string());
-            continue;
-        }
-
-        // Soundex of the transcript word, computed once per word (not per pair).
-        let core_soundex = soundex(&core_lower);
-
-        let mut best_match: Option<(&str, f32)> = None;
-
-        for cw in &prepared {
-            // Exact (case-insensitive) match can't be beaten — take it and stop.
-            // Gated by `threshold > 0.0` to preserve the prior semantics where a
-            // 0.0 threshold disables all replacement.
-            if cw.lower == core_lower {
-                if threshold > 0.0 {
-                    best_match = Some((cw.original, 0.0));
-                }
-                break;
-            }
-
-            // Length check on CHARACTER count: skip if lengths differ by >30%
-            let len_ratio = core_char_len as f32 / cw.char_len as f32;
-            if !(0.7..=1.3).contains(&len_ratio) {
+    while i < words.len() {
+        let mut best: Option<(usize, &str, f32)> = None;
+        // Longest first, so on a tie the whole term wins over its first word.
+        for n in (1..=3).rev() {
+            if i + n > words.len() {
                 continue;
             }
-
-            // Normalized Levenshtein distance (0.0 = identical, 1.0 = completely different)
-            let lev_dist = strsim::normalized_levenshtein(&core_lower, &cw.lower);
-            // Convert similarity (0-1) to distance (0-1)
-            let distance = 1.0 - lev_dist as f32;
-
-            // Soundex phonetic bonus: if same soundex, reduce distance by 30%
-            let soundex_bonus = if core_soundex == cw.soundex { 0.7 } else { 1.0 };
-
-            let adjusted_distance = distance * soundex_bonus;
-
-            if adjusted_distance < threshold
-                && best_match.is_none_or(|(_, best)| adjusted_distance < best)
-            {
-                best_match = Some((cw.original, adjusted_distance));
+            let ngram = &words[i..i + n];
+            // Inner word boundaries must be bare: "Charge B, che" stops at "B,".
+            let crosses_punctuation = ngram[..n - 1]
+                .iter()
+                .any(|w| !split_punctuation(w).2.is_empty())
+                || ngram[1..]
+                    .iter()
+                    .any(|w| !split_punctuation(w).0.is_empty());
+            if crosses_punctuation {
+                continue;
+            }
+            let candidate: String = ngram.iter().map(|w| match_key(w)).collect();
+            for (original, key) in &keys {
+                let Some(score) = match_score(&candidate, key) else {
+                    continue;
+                };
+                if score < threshold && best.is_none_or(|(_, _, b)| score < b) {
+                    best = Some((n, original, score));
+                }
             }
         }
 
-        if let Some((replacement, _dist)) = best_match {
-            // Preserve the original case pattern
-            let corrected = match_case_pattern(core, replacement);
-            result.push(format!("{}{}{}", prefix_punct, corrected, suffix_punct));
-        } else {
-            result.push(word.to_string());
+        match best {
+            Some((n, replacement, _)) => {
+                let (prefix, first_core, _) = split_punctuation(words[i]);
+                let (_, _, suffix) = split_punctuation(words[i + n - 1]);
+                let corrected = match_case_pattern(first_core, replacement);
+                result.push(format!("{prefix}{corrected}{suffix}"));
+                i += n;
+            }
+            None => {
+                result.push(words[i].to_string());
+                i += 1;
+            }
         }
     }
 
     result.join(" ")
 }
 
-/// Simple Soundex implementation for phonetic matching.
-/// Returns a 4-character code (e.g., "R163" for "Robert").
-fn soundex(word: &str) -> String {
-    if word.is_empty() {
-        return "0000".to_string();
-    }
-
-    let chars: Vec<char> = word.chars().collect();
-    let first = chars[0].to_uppercase().next().unwrap_or('0');
-
-    let code_for = |c: char| -> Option<char> {
-        match c {
-            'b' | 'f' | 'p' | 'v' => Some('1'),
-            'c' | 'g' | 'j' | 'k' | 'q' | 's' | 'x' | 'z' => Some('2'),
-            'd' | 't' => Some('3'),
-            'l' => Some('4'),
-            'm' | 'n' => Some('5'),
-            'r' => Some('6'),
-            _ => None, // vowels and h, w, y
-        }
-    };
-
-    let mut result = String::with_capacity(4);
-    result.push(first);
-
-    let mut last_code = code_for(chars[0].to_lowercase().next().unwrap_or(' '));
-
-    for &ch in &chars[1..] {
-        let code = code_for(ch.to_lowercase().next().unwrap_or(' '));
-        if let Some(c) = code {
-            if Some(c) != last_code {
-                result.push(c);
-                if result.len() == 4 {
-                    break;
-                }
-            }
-        }
-        last_code = code;
-    }
-
-    // Pad with zeros
-    while result.len() < 4 {
-        result.push('0');
-    }
-
-    result
-}
-
-/// Split a word into (leading punctuation, core word, trailing punctuation)
+/// Split a word into (leading punctuation, core word, trailing punctuation).
+/// Anything not a letter or digit at either end is punctuation, including
+/// French guillemets.
 fn split_punctuation(word: &str) -> (&str, &str, &str) {
-    let bytes = word.as_bytes();
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_punctuation())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_punctuation())
-        .map(|p| p + 1)
-        .unwrap_or(0);
-
-    if start >= end {
+    let Some(start) = word
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(i, _)| i)
+    else {
         return (word, "", "");
-    }
-
+    };
+    let end = word
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map_or(word.len(), |(i, c)| i + c.len_utf8());
     (&word[..start], &word[start..end], &word[end..])
 }
 
@@ -421,26 +440,26 @@ mod tests {
 
     #[test]
     fn test_remove_filler_words_french() {
-        let result = remove_filler_words("euh je veux euh installer ça");
+        let result = remove_filler_words("euh je veux euh installer ça", "fr");
         assert_eq!(result, "je veux installer ça");
     }
 
     #[test]
     fn test_remove_filler_words_english() {
-        let result = remove_filler_words("um I want to uh install that");
+        let result = remove_filler_words("um I want to uh install that", "en");
         assert_eq!(result, "I want to install that");
     }
 
     #[test]
     fn test_remove_filler_preserves_real_words() {
-        let result = remove_filler_words("le chat mange la souris");
+        let result = remove_filler_words("le chat mange la souris", "fr");
         assert_eq!(result, "le chat mange la souris");
     }
 
     #[test]
     fn test_remove_filler_empty() {
-        assert_eq!(remove_filler_words(""), "");
-        assert_eq!(remove_filler_words("euh"), "");
+        assert_eq!(remove_filler_words("", "fr"), "");
+        assert_eq!(remove_filler_words("euh", "fr"), "");
     }
 
     // --- Stutter collapse ---
@@ -469,25 +488,6 @@ mod tests {
         // Words longer than 3 chars are never collapsed (likely intentional repetition)
         let result = collapse_stutters("oui oui oui bien sûr");
         assert_eq!(result, "oui oui oui bien sûr");
-    }
-
-    // --- Soundex ---
-
-    #[test]
-    fn test_soundex_basic() {
-        assert_eq!(soundex("robert"), "R163");
-        assert_eq!(soundex("rupert"), "R163");
-    }
-
-    #[test]
-    fn test_soundex_empty() {
-        assert_eq!(soundex(""), "0000");
-    }
-
-    #[test]
-    fn test_soundex_similar_french() {
-        // "claude" and "clode" should have same soundex
-        assert_eq!(soundex("claude"), soundex("clode"));
     }
 
     // --- Custom words ---
@@ -570,6 +570,7 @@ mod tests {
         let result = process_transcription(
             "euh je je je veux installer Wisper",
             &custom,
+            "fr",
             0.3,
             true, // filler removal
             true, // stutter collapse
@@ -579,7 +580,7 @@ mod tests {
 
     #[test]
     fn test_process_transcription_empty() {
-        let result = process_transcription("", &[], 0.3, true, true);
+        let result = process_transcription("", &[], "fr", 0.3, true, true);
         assert_eq!(result, "");
     }
 
@@ -588,6 +589,7 @@ mod tests {
         let result = process_transcription(
             "vérifie la config. Sous-titrage Société Radio-Canada",
             &[],
+            "fr",
             0.3,
             false,
             false,
@@ -600,6 +602,7 @@ mod tests {
         let result = process_transcription(
             "Bonjour. Sous-titrage Société Radio-Canada Sous-titrage Société Radio-Canada",
             &[],
+            "fr",
             0.3,
             false,
             false,
@@ -612,6 +615,7 @@ mod tests {
         let result = process_transcription(
             "Merci. Sous-titres réalisés par la communauté d'Amara.org",
             &[],
+            "fr",
             0.3,
             false,
             false,
@@ -624,6 +628,7 @@ mod tests {
         let result = process_transcription(
             "bonjour le monde",
             &[],
+            "fr",
             0.3,
             false, // no filler removal
             false, // no stutter collapse
@@ -664,5 +669,171 @@ mod tests {
         assert_eq!(match_case_pattern("ABC123", "hello"), "HELLO");
         // No cased letters at all → treated as lowercase (replacement unchanged).
         assert_eq!(match_case_pattern("123", "hello"), "hello");
+    }
+
+    // --- Accent-insensitive matching ---
+
+    #[test]
+    fn match_key_strips_accents_case_and_punctuation() {
+        assert_eq!(match_key("Café"), "cafe");
+        assert_eq!(match_key("Élodie,"), "elodie");
+        assert_eq!(match_key("«Noël»"), "noel");
+    }
+
+    #[test]
+    fn unaccented_word_matches_accented_custom_word() {
+        let custom = vec!["café".to_string()];
+        assert_eq!(
+            apply_custom_words("un cafe noir", &custom, 0.18),
+            "un café noir"
+        );
+        let custom = vec!["Hélène".to_string()];
+        assert_eq!(
+            apply_custom_words("j'appelle helene demain", &custom, 0.18),
+            "j'appelle Hélène demain"
+        );
+    }
+
+    // --- N-grams ---
+
+    #[test]
+    fn multi_word_custom_term_matches_an_ngram() {
+        let custom = vec!["Claude Code".to_string()];
+        assert_eq!(
+            apply_custom_words("lance claud code maintenant", &custom, 0.18),
+            "lance Claude Code maintenant"
+        );
+    }
+
+    #[test]
+    fn ngram_keeps_outer_punctuation() {
+        let custom = vec!["Claude Code".to_string()];
+        assert_eq!(
+            apply_custom_words("ouvre (claude code).", &custom, 0.18),
+            "ouvre (Claude Code)."
+        );
+    }
+
+    #[test]
+    fn ngram_never_spans_punctuation() {
+        let custom = vec!["Claude Code".to_string()];
+        assert_eq!(
+            apply_custom_words("j'ai dit claude, code", &custom, 0.18),
+            "j'ai dit claude, code"
+        );
+    }
+
+    #[test]
+    fn whole_term_wins_a_tie_with_its_first_word() {
+        let custom = vec!["Claude".to_string(), "Claude Code".to_string()];
+        assert_eq!(
+            apply_custom_words("claude code marche", &custom, 0.18),
+            "Claude Code marche"
+        );
+    }
+
+    // --- Threshold ---
+
+    #[test]
+    fn threshold_bounds_the_edit_distance() {
+        let custom = vec!["Whisper".to_string()];
+        // "wisper" is 1 edit over 7 chars (0.14).
+        assert_eq!(apply_custom_words("wisper", &custom, 0.18), "Whisper");
+        assert_eq!(apply_custom_words("wisper", &custom, 0.1), "wisper");
+        // "cloud" vs "Claude" is 2 edits over 6 (0.33): too far at the default.
+        let custom = vec!["Claude".to_string()];
+        assert_eq!(apply_custom_words("cloud", &custom, 0.18), "cloud");
+    }
+
+    #[test]
+    fn zero_threshold_disables_replacement() {
+        let custom = vec!["Claude".to_string()];
+        assert_eq!(apply_custom_words("claude", &custom, 0.0), "claude");
+    }
+
+    // --- Language-tied fillers ---
+
+    #[test]
+    fn french_interjections_are_kept() {
+        assert_eq!(
+            remove_filler_words("ben oui, bah non, hein ? ah oh eh", "fr"),
+            "ben oui, bah non, hein ? ah oh eh"
+        );
+        assert_eq!(
+            remove_filler_words("ça ressemble à like", "fr"),
+            "ça ressemble à like"
+        );
+    }
+
+    #[test]
+    fn universal_fillers_are_removed_in_any_language() {
+        assert_eq!(remove_filler_words("euh, bon hmm mmm", "fr"), "bon");
+        assert_eq!(remove_filler_words("euh bonjour hmm", "auto"), "bonjour");
+    }
+
+    #[test]
+    fn gated_fillers_need_the_language() {
+        assert_eq!(remove_filler_words("um yes", "en"), "yes");
+        // German "um" means "at/around".
+        assert_eq!(remove_filler_words("um acht Uhr", "de"), "um acht Uhr");
+        assert_eq!(remove_filler_words("um yes", "auto"), "um yes");
+        assert_eq!(remove_filler_words("äh ja", "de-DE"), "ja");
+    }
+
+    // --- Prompt budget ---
+
+    #[test]
+    fn short_vocabulary_is_prompted_whole() {
+        let words = vec!["Claude".to_string(), "Tauri".to_string()];
+        assert_eq!(prompted_word_count(&words, "fr"), 2);
+    }
+
+    #[test]
+    fn long_vocabulary_is_truncated_to_the_token_budget() {
+        let words: Vec<String> = (0..200).map(|i| format!("Mot{i:03}accentué")).collect();
+        let count = prompted_word_count(&words, "fr");
+        assert!(count > 0 && count < words.len());
+        let prompt = build_initial_prompt(&words, "fr");
+        assert!(estimated_tokens(&prompt) <= WHISPER_PROMPT_TOKEN_BUDGET);
+        // Whole words only, cut at the end of the list.
+        assert!(prompt.ends_with(&words[count - 1]));
+        assert!(!prompt.contains(&words[count]));
+    }
+
+    #[test]
+    fn oversized_first_word_yields_no_prompt() {
+        let words = vec!["x".repeat(1000)];
+        assert_eq!(prompted_word_count(&words, "fr"), 0);
+        assert_eq!(build_initial_prompt(&words, "fr"), "");
+    }
+
+    // --- Vocabulary echo ---
+
+    #[test]
+    fn transcript_that_reads_back_the_list_is_an_echo() {
+        let vocab = vec![
+            "Claude".to_string(),
+            "Tauri".to_string(),
+            "Whisper".to_string(),
+        ];
+        assert!(echoes_vocabulary("Claude, Tauri, Whisper.", &vocab));
+        assert!(echoes_vocabulary(
+            "Vocabulaire: Claude, Tauri, Whisper",
+            &vocab
+        ));
+    }
+
+    #[test]
+    fn sentence_using_custom_words_is_not_an_echo() {
+        let vocab = vec![
+            "Claude".to_string(),
+            "Tauri".to_string(),
+            "Whisper".to_string(),
+        ];
+        assert!(!echoes_vocabulary(
+            "j'utilise Claude avec Tauri et Whisper pour dicter mon texte",
+            &vocab
+        ));
+        assert!(!echoes_vocabulary("Claude, Tauri", &vocab));
     }
 }

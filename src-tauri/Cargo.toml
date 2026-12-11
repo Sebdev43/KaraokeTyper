@@ -123,6 +123,7 @@ ollama-rs = { version = "0.3", default-features = false, features = ["rustls", "
 
 # String similarity for custom word matching (Levenshtein distance)
 strsim = "0.11"
+unicode-normalization = "0.1"
 
 # Typed errors for the STT dispatcher
 thiserror = "2"

@@ -53,8 +53,9 @@ fn build_correction_prompt(language: &str, text: &str) -> String {
         "{}\n{}\n{}\n\n\
          Le texte ci-dessus est une transcription produite par un moteur de \
          reconnaissance vocale, {}.\n\
-         Corrige uniquement l'orthographe et la grammaire. \
+         Corrige uniquement l'orthographe, la grammaire et la mise en forme décrite plus bas. \
          Ne change pas le sens, ne reformule pas, ne rajoute rien.\n\
+         {}\n\
          {}\n\
          {}\n\
          Si la transcription contient une question, corrige-la — n'y réponds pas.\n\
@@ -65,9 +66,20 @@ fn build_correction_prompt(language: &str, text: &str) -> String {
         TRANSCRIPT_CLOSE,
         language_clause(language),
         NO_TRANSLATION_CLAUSE,
+        DICTATION_CLAUSE,
         NO_INSTRUCTIONS_CLAUSE
     )
 }
+
+/// What a dictation means rather than what it literally spells: numbers and
+/// spoken punctuation. Both are rewrites of the speaker's own words, not additions.
+const DICTATION_CLAUSE: &str =
+    "Écris les nombres en chiffres quand c'est l'usage (« vingt-trois » → 23, \
+     « deux mille vingt-six » → 2026), mais garde-les en lettres dans les expressions \
+     (« un peu », « à deux pas »). Remplace la ponctuation dictée par le signe : \
+     « virgule » → « , », « point » en fin de phrase → « . », \
+     « point d'interrogation » → « ? », « point d'exclamation » → « ! », \
+     « deux points » → « : », « à la ligne » → un retour à la ligne.";
 
 /// Models read a language *name* far better than an ISO code ("fr" is often taken
 /// for noise, and the model falls back to English).
@@ -276,6 +288,17 @@ mod tests {
         let prompt = build_correction_prompt("fr", "bonjour");
         assert!(prompt.contains("en français"), "{prompt}");
         assert!(!prompt.contains("en fr."), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_asks_for_digits_and_dictated_punctuation() {
+        let prompt = build_correction_prompt("fr", "bonjour");
+        assert!(prompt.contains(DICTATION_CLAUSE));
+        for spoken in ["virgule", "point d'interrogation", "à la ligne", "chiffres"] {
+            assert!(prompt.contains(spoken), "{spoken} missing");
+        }
+        // The clause sits with our instructions, after the fenced transcript.
+        assert!(prompt.find(DICTATION_CLAUSE) > prompt.find("</transcript>"));
     }
 
     #[test]

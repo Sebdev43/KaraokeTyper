@@ -141,7 +141,7 @@ const initialState = {
   shortcutActivation: "Hold" as ShortcutActivation,
   holdThresholdMs: 300,
   customWords: [] as string[],
-  customWordsThreshold: 0.3,
+  customWordsThreshold: 0.18,
   fillerRemovalEnabled: true,
   stutterCollapseEnabled: true,
   ollamaEnabled: false,

@@ -111,6 +111,11 @@ fn stop_grace(ever_received: bool) -> Duration {
     }
 }
 
+/// Audio kept recording after the key is released. People let go while the last
+/// word is still sounding, and the device holds its latest chunk back for tens of
+/// milliseconds: stopping on the spot cut the end of that word.
+const POST_ROLL: Duration = Duration::from_millis(300);
+
 /// How long `StopHandle::wait` waits for the worker: the longest grace plus slack.
 const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -915,6 +920,24 @@ fn run_worker(
                             crate::dev_log!(
                                 "[AUDIO/WORKER] Audio arrived, buffer: {} samples",
                                 audio_buffer.len()
+                            );
+                        }
+                    }
+
+                    // Keep listening briefly past the release (see `POST_ROLL`). Only for a
+                    // live dictation: an unpaired Stop or a dead stream ends at once.
+                    if was_recording && captured_this_session {
+                        let deadline = Instant::now() + POST_ROLL;
+                        while Instant::now() < deadline {
+                            if drain_ring(&mut consumer, &mut resampler, &mut converted) == 0 {
+                                std::thread::sleep(RING_POLL_INTERVAL);
+                                continue;
+                            }
+                            process_audio(
+                                &converted,
+                                &vad,
+                                &mut frame_accumulator,
+                                &mut audio_buffer,
                             );
                         }
                     }
@@ -1935,6 +1958,27 @@ mod tests {
             "a Start queued during the release tick must start a recording, not be lost"
         );
         let _ = worker.stop();
+        worker.handle.join().expect("worker panicked");
+    }
+
+    #[test]
+    fn audio_arriving_just_after_the_release_is_kept() {
+        let mut worker = WorkerUnderTest::spawn();
+        let ready = worker.start();
+        std::thread::sleep(RING_POLL_INTERVAL * 5);
+        worker.feed(&[0.1; 1_600]);
+        ready.recv_timeout(SLACK).expect("ready");
+        let (reply_tx, reply_rx) = mpsc::channel();
+        worker.cmd_tx.send(Cmd::Stop(reply_tx)).expect("send Stop");
+        // The end of the last word, delivered by the device after the release.
+        std::thread::sleep(POST_ROLL / 3);
+        worker.feed(&[0.2; 1_600]);
+        let samples = reply_rx.recv_timeout(SLACK).expect("Stop must answer");
+        assert!(
+            samples.contains(&0.2),
+            "the tail after the release was dropped"
+        );
+        worker.cmd_tx.send(Cmd::Shutdown).expect("send Shutdown");
         worker.handle.join().expect("worker panicked");
     }
 

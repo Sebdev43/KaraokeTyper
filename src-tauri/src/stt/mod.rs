@@ -18,5 +18,5 @@ pub mod types;
 pub use engines::{load, transcribe, GpuChoice, LoadedEngine};
 pub use error::SttError;
 pub use hybrid::{HybridPolicy, SttLane};
-pub use runtime::{capture_secs, EngineSlots, SttEngine};
+pub use runtime::{capture_secs, EngineSlots, SttEngine, Transcript};
 pub use types::EngineType;

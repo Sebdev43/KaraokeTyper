@@ -527,6 +527,10 @@ const CLIPBOARD_READBACK_MS: u64 = 300;
 /// too-short wait means pasting the user's own copied data into the focused window.
 const MIN_CLIPBOARD_SETTLE_MS: u64 = 50;
 
+/// Same wait for a remote desktop, whose client first has to notice the new clipboard
+/// and send it to the other machine.
+const REMOTE_CLIPBOARD_SETTLE_MS: u64 = 400;
+
 /// Ceiling on the user-configured pre-paste wait.
 ///
 /// `key_delay_ms` is a `u32` that reaches us from settings.json and from the settings
@@ -652,52 +656,48 @@ impl TextOutput {
                 PasteMethod::Direct => {
                     let t1 = std::time::Instant::now();
 
-                    // Remote desktop (RustDesk, AnyDesk): use DIRECT TYPING.
-                    // Clipboard paste doesn't work because the local clipboard
-                    // doesn't sync to the remote machine in time. xdotool type
-                    // sends each character as a key event that RustDesk forwards
-                    // instantly to the remote — no clipboard needed.
+                    // Remote desktop: typing is preferred, the clipboard may lag behind
+                    // on the remote side. Terminal: always the clipboard. Without a
+                    // layout-aware typing tool: the clipboard everywhere.
                     #[cfg(target_os = "linux")]
                     let is_remote = Self::is_remote_desktop_focused();
                     #[cfg(not(target_os = "linux"))]
                     let is_remote = false;
+                    #[cfg(target_os = "linux")]
+                    let use_clipboard = Self::direct_uses_clipboard(
+                        Self::has_native_direct_tool(),
+                        is_remote,
+                        !is_remote && Self::is_terminal_focused(),
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let use_clipboard = false;
 
-                    if is_remote {
-                        crate::dev_log!("[OUTPUT] Remote desktop — direct typing (xdotool type)");
-                        Self::try_direct_typing(text)?;
-                    } else {
-                        // Local apps: terminal → clipboard paste, other → xdotool type
+                    if use_clipboard {
                         #[cfg(target_os = "linux")]
-                        let use_clipboard =
-                            Self::is_terminal_focused() || !Self::has_native_direct_tool();
+                        let effective_method = Self::resolve_paste_method(&PasteMethod::Direct);
                         #[cfg(not(target_os = "linux"))]
-                        let use_clipboard = false;
+                        let effective_method = PasteMethod::CtrlV;
 
-                        if use_clipboard {
-                            #[cfg(target_os = "linux")]
-                            let effective_method = Self::resolve_paste_method(&PasteMethod::Direct);
-                            #[cfg(not(target_os = "linux"))]
-                            let effective_method = PasteMethod::CtrlV;
+                        crate::dev_log!("[OUTPUT] Clipboard paste ({:?})", effective_method);
 
-                            crate::dev_log!("[OUTPUT] Clipboard paste ({:?})", effective_method);
-
-                            saved_clipboard = self.snapshot_clipboard();
-                            self.set_clipboard_text(text)?;
-                            clipboard_used = true;
-                            thread::sleep(Duration::from_millis(
-                                self.key_delay_ms.max(MIN_CLIPBOARD_SETTLE_MS),
-                            ));
-
-                            let saved_method = self.paste_method.clone();
-                            self.paste_method = effective_method;
-                            let shortcut_result = self.send_paste_shortcut();
-                            self.paste_method = saved_method;
-                            shortcut_result?;
-
-                            thread::sleep(Duration::from_millis(50));
+                        saved_clipboard = self.snapshot_clipboard();
+                        self.set_clipboard_text(text)?;
+                        clipboard_used = true;
+                        thread::sleep(Duration::from_millis(self.key_delay_ms.max(if is_remote {
+                            REMOTE_CLIPBOARD_SETTLE_MS
                         } else {
-                            Self::try_direct_typing(text)?;
-                        }
+                            MIN_CLIPBOARD_SETTLE_MS
+                        })));
+
+                        let saved_method = self.paste_method.clone();
+                        self.paste_method = effective_method;
+                        let shortcut_result = self.send_paste_shortcut();
+                        self.paste_method = saved_method;
+                        shortcut_result?;
+
+                        thread::sleep(Duration::from_millis(50));
+                    } else {
+                        Self::try_direct_typing(text)?;
                     }
                     crate::dev_log!(
                         "[OUTPUT_TIMING] Direct type: {}ms",
@@ -1305,6 +1305,12 @@ impl TextOutput {
         }
     }
 
+    /// Whether `PasteMethod::Direct` goes through the clipboard instead of typing.
+    #[cfg(target_os = "linux")]
+    fn direct_uses_clipboard(native_tool: bool, is_remote: bool, is_terminal: bool) -> bool {
+        !native_tool || (is_terminal && !is_remote)
+    }
+
     /// Check if a native direct-typing tool is available that handles keyboard
     /// layouts correctly (AZERTY, QWERTZ, etc.).
     ///
@@ -1330,7 +1336,6 @@ impl TextOutput {
 
     /// Direct typing: try native tools based on session type.
     /// Follows Handy's approach: Wayland tools for Wayland, X11 tools for X11.
-    /// ydotool is tried on BOTH (works via uinput, layout-aware).
     /// Never use wtype on X11 — it runs but uses wrong keymap (AZERTY garbled).
     fn try_direct_typing(text: &str) -> Result<(), String> {
         #[cfg(target_os = "linux")]
@@ -1345,7 +1350,8 @@ impl TextOutput {
             );
 
             if is_wayland {
-                // Wayland: kwtype → wtype → dotool → ydotool
+                // Wayland: kwtype → wtype → dotool. Never `ydotool type`: it sends
+                // QWERTY keycodes, garbled on AZERTY (a → q, m → ,).
                 if desktop == Desktop::Kde && Self::is_tool_available("kwtype") {
                     crate::dev_log!("[OUTPUT] Direct: using kwtype (KDE Wayland)");
                     return Self::run_direct_tool("kwtype", &["--", text]);
@@ -1357,10 +1363,6 @@ impl TextOutput {
                 if Self::is_tool_available("dotool") {
                     crate::dev_log!("[OUTPUT] Direct: using dotool");
                     return Self::run_dotool_type(text);
-                }
-                if Self::is_tool_available("ydotool") {
-                    crate::dev_log!("[OUTPUT] Direct: using ydotool");
-                    return Self::run_direct_tool("ydotool", &["type", "--", text]);
                 }
             } else {
                 // X11: ONLY xdotool handles keyboard layouts correctly.
@@ -1544,7 +1546,7 @@ impl TextOutput {
             .map_err(|e| format!("Failed to spawn dotool: {}", e))?;
 
         // Failing to reach stdin means nothing was typed, so it must be an error rather
-        // than a silent Ok — otherwise the caller never falls through to ydotool/enigo.
+        // than a silent Ok — otherwise the failure would go unreported.
         let mut stdin = child
             .stdin
             .take()
@@ -1877,6 +1879,15 @@ mod tests {
             // This test verifies the function doesn't panic.
             // Actual result depends on the test environment.
             let _result = TextOutput::is_wayland();
+        }
+
+        #[test]
+        fn remote_desktop_without_a_layout_aware_tool_uses_the_clipboard() {
+            // GNOME Wayland + RustDesk: typing would send QWERTY keycodes.
+            assert!(TextOutput::direct_uses_clipboard(false, true, false));
+            assert!(!TextOutput::direct_uses_clipboard(true, true, false));
+            assert!(TextOutput::direct_uses_clipboard(true, false, true));
+            assert!(!TextOutput::direct_uses_clipboard(true, false, false));
         }
 
         #[test]

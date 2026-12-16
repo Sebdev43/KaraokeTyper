@@ -527,9 +527,23 @@ const CLIPBOARD_READBACK_MS: u64 = 300;
 /// too-short wait means pasting the user's own copied data into the focused window.
 const MIN_CLIPBOARD_SETTLE_MS: u64 = 50;
 
-/// Same wait for a remote desktop, whose client first has to notice the new clipboard
-/// and send it to the other machine.
-const REMOTE_CLIPBOARD_SETTLE_MS: u64 = 400;
+/// Same wait for a remote desktop. RustDesk looks for a new clipboard every 500 ms, then
+/// has to send it to the other machine: a Ctrl+V that overtakes it pastes the old content.
+const REMOTE_CLIPBOARD_SETTLE_MS: u64 = 1_000;
+
+/// [`CLIPBOARD_READBACK_MS`] for a remote desktop: the restored content is synced too, so
+/// it must not reach the other machine before the application there has pasted.
+const REMOTE_CLIPBOARD_READBACK_MS: u64 = 1_500;
+
+/// Waits before the paste shortcut and before restoring the clipboard, in milliseconds.
+fn clipboard_waits(key_delay_ms: u64, is_remote: bool) -> (u64, u64) {
+    let (settle, readback) = if is_remote {
+        (REMOTE_CLIPBOARD_SETTLE_MS, REMOTE_CLIPBOARD_READBACK_MS)
+    } else {
+        (MIN_CLIPBOARD_SETTLE_MS, CLIPBOARD_READBACK_MS)
+    };
+    (key_delay_ms.max(settle), readback)
+}
 
 /// Ceiling on the user-configured pre-paste wait.
 ///
@@ -649,6 +663,12 @@ impl TextOutput {
         // What the user had copied, captured just before we overwrite it.
         let mut saved_clipboard = ClipboardSnapshot::Empty;
 
+        #[cfg(target_os = "linux")]
+        let is_remote = Self::is_remote_desktop_focused();
+        #[cfg(not(target_os = "linux"))]
+        let is_remote = false;
+        let (settle_ms, readback_ms) = clipboard_waits(self.key_delay_ms, is_remote);
+
         // Run the paste in a closure so the security clipboard-clear below always
         // executes — even if a paste step fails *after* the clipboard was set.
         let paste_outcome: Result<(), String> = (|| {
@@ -659,10 +679,6 @@ impl TextOutput {
                     // Remote desktop: typing is preferred, the clipboard may lag behind
                     // on the remote side. Terminal: always the clipboard. Without a
                     // layout-aware typing tool: the clipboard everywhere.
-                    #[cfg(target_os = "linux")]
-                    let is_remote = Self::is_remote_desktop_focused();
-                    #[cfg(not(target_os = "linux"))]
-                    let is_remote = false;
                     #[cfg(target_os = "linux")]
                     let use_clipboard = Self::direct_uses_clipboard(
                         Self::has_native_direct_tool(),
@@ -683,11 +699,7 @@ impl TextOutput {
                         saved_clipboard = self.snapshot_clipboard();
                         self.set_clipboard_text(text)?;
                         clipboard_used = true;
-                        thread::sleep(Duration::from_millis(self.key_delay_ms.max(if is_remote {
-                            REMOTE_CLIPBOARD_SETTLE_MS
-                        } else {
-                            MIN_CLIPBOARD_SETTLE_MS
-                        })));
+                        thread::sleep(Duration::from_millis(settle_ms));
 
                         let saved_method = self.paste_method.clone();
                         self.paste_method = effective_method;
@@ -715,9 +727,8 @@ impl TextOutput {
                         t1.elapsed().as_millis()
                     );
 
-                    let wait = self.key_delay_ms.max(MIN_CLIPBOARD_SETTLE_MS);
-                    crate::dev_log!("[OUTPUT] Waiting {}ms before pasting...", wait);
-                    thread::sleep(Duration::from_millis(wait));
+                    crate::dev_log!("[OUTPUT] Waiting {}ms before pasting...", settle_ms);
+                    thread::sleep(Duration::from_millis(settle_ms));
 
                     let t2 = std::time::Instant::now();
                     self.send_paste_shortcut()?;
@@ -739,7 +750,7 @@ impl TextOutput {
         // a paste-shortcut error would leave the transcription sitting on the system
         // clipboard, which is also why the transcription is never what we restore.
         if clipboard_used {
-            thread::sleep(Duration::from_millis(CLIPBOARD_READBACK_MS));
+            thread::sleep(Duration::from_millis(readback_ms));
             self.restore_clipboard(saved_clipboard);
             crate::dev_log!("[OUTPUT] Clipboard restored after paste");
         }
@@ -1879,6 +1890,19 @@ mod tests {
             // This test verifies the function doesn't panic.
             // Actual result depends on the test environment.
             let _result = TextOutput::is_wayland();
+        }
+
+        #[test]
+        fn remote_desktops_get_time_to_sync_the_clipboard_both_ways() {
+            let (settle, readback) = clipboard_waits(10, true);
+            // RustDesk's clipboard listener wakes up every 500 ms.
+            assert!(settle > 500 && readback > 500);
+            assert_eq!(
+                clipboard_waits(10, false),
+                (MIN_CLIPBOARD_SETTLE_MS, CLIPBOARD_READBACK_MS)
+            );
+            // A longer wait chosen by the user is kept.
+            assert_eq!(clipboard_waits(1_800, true).0, 1_800);
         }
 
         #[test]
